@@ -1,0 +1,124 @@
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmdirSync, unlinkSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { agentName, roleContext } from './role-context.mjs';
+import { parseReply } from './state.mjs';
+
+function collect(command, args, options) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: options.project, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
+      signal: options.signal,
+    });
+    let text = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => { text += chunk; });
+    child.on('error', reject);
+    child.stdin.on('error', error => {
+      if (error.code !== 'EPIPE') reject(error);
+    });
+    child.on('close', (code, signal) => {
+      if (code === 0) resolve(text);
+      else {
+        const error = new Error(command + ' завершился: ' + (signal ?? code));
+        error.stdout = text;
+        reject(error);
+      }
+    });
+    child.stdin.end(options.input);
+  });
+}
+
+export function codexArguments(model, instructions, output) {
+  return [
+    'exec', '--json', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only',
+    '-c', 'developer_instructions=' + JSON.stringify(instructions),
+    '-c', 'approval_policy="never"',
+    ...(model ? ['--model', model] : []),
+    '--output-last-message', output, '-',
+  ];
+}
+
+export function openCodeArguments(model, role) {
+  return [
+    'run', '--standalone', '--archived', '--format', 'json', '--agent', agentName(role),
+    ...(model ? ['--model', model] : []),
+    'Use the AnanasAIHarness workflow input below.',
+  ];
+}
+
+export function verifyProfile(text, name, instructions) {
+  let payload;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    throw new Error('OpenCode не вернул список профилей в JSON.');
+  }
+  const profiles = Array.isArray(payload) ? payload : (payload?.data ?? []);
+  const profile = profiles.find(agent => agent.id === name);
+  if (profile?.mode !== 'primary' || profile.system?.trim() !== instructions.trim()) {
+    throw new Error('OpenCode не загрузил ожидаемый профиль ' + name + '. Проверьте установку.');
+  }
+}
+
+function* openCodeEvents(text) {
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim().startsWith('{')) continue;
+    try {
+      yield JSON.parse(line);
+    } catch {
+      continue;
+    }
+  }
+}
+
+function openCodeError(text) {
+  for (const event of openCodeEvents(text)) {
+    if (event.type === 'error') {
+      const error = event.error?.data?.message ?? event.error?.message;
+      return new Error('OpenCode: ' + (error ?? 'ошибка сессии'));
+    }
+  }
+}
+
+export function openCodeReply(text) {
+  const error = openCodeError(text);
+  if (error) throw error;
+  const parts = [];
+  for (const event of openCodeEvents(text)) {
+    if (event.type === 'text' && typeof event.part?.text === 'string') parts.push(event.part.text);
+  }
+  if (!parts.length) throw new Error('OpenCode не вернул текст ответа. Проверьте модель и провайдера.');
+  try {
+    return parseReply(parts.at(-1));
+  } catch {
+    return parseReply(parts.join('\n'));
+  }
+}
+
+export async function runRole({ platform, project, core, role, model, input, signal }) {
+  const instructions = roleContext(core, role);
+  const options = { project, input, signal };
+  if (platform === 'opencode') {
+    const binary = process.env.AGENTHARNESS_OPENCODE || 'opencode';
+    const profiles = await collect(binary, ['debug', 'agents', '--standalone'], { project, signal });
+    verifyProfile(profiles, agentName(role), instructions);
+    try {
+      return openCodeReply(await collect(binary, openCodeArguments(model, role), options));
+    } catch (error) {
+      throw (error.stdout && openCodeError(error.stdout)) || error;
+    }
+  }
+
+  const scratch = mkdtempSync(join(tmpdir(), 'agentharness-codex-'));
+  const output = join(scratch, 'reply.json');
+  try {
+    await collect(process.env.AGENTHARNESS_CODEX || 'codex', codexArguments(model, instructions, output), options);
+    if (!existsSync(output)) throw new Error('Codex не вернул итоговый ответ.');
+    return parseReply(readFileSync(output, 'utf8'));
+  } finally {
+    if (existsSync(output)) unlinkSync(output);
+    rmdirSync(scratch);
+  }
+}

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { agentName, openCodeProfile } from './core/workflow/role-context.mjs';
 
 const release = dirname(fileURLToPath(import.meta.url));
 const roles = ['requirements', 'architect'];
@@ -33,9 +34,17 @@ export function distribution(root, platform) {
     }
     if (platform !== 'codex') {
       files.push(['adapters/opencode/' + name + '.md', '.opencode/agents/' + name + '.md']);
+      if (stat(join(root, 'core/workflow/role-context.mjs'))) {
+        files.push(['core/agents/' + role + '.md', '.opencode/agents/' + agentName(role) + '.md', role]);
+      }
     }
   }
   return files;
+}
+
+export function distributionContents(root, [source, , role]) {
+  if (role) return Buffer.from(openCodeProfile(join(root, 'core'), role));
+  return readFileSync(join(root, source));
 }
 
 function targetState(root, path) {
@@ -61,12 +70,12 @@ function applyChange(root, change) {
   }
   mkdirSync(dirname(target), { recursive: true });
   if (!present) {
-    copyFileSync(change.from, target, constants.COPYFILE_EXCL);
+    writeFileSync(target, change.updated, { flag: 'wx' });
     return;
   }
 
   const temporary = join(dirname(target), '.agentharness-' + randomUUID() + '.tmp');
-  copyFileSync(change.from, temporary, constants.COPYFILE_EXCL);
+  writeFileSync(temporary, change.updated, { flag: 'wx' });
   try {
     renameSync(temporary, target);
   } catch (error) {
@@ -94,7 +103,7 @@ function install(targetArg, platform, flags) {
   const next = distribution(sourceRoot, platform);
   const previousRoot = args.length ? realpathSync(resolve(args[1])) : undefined;
   const previous = new Map(previousRoot
-    ? distribution(previousRoot, platform).map(([src, dst]) => [dst, join(previousRoot, src)])
+    ? distribution(previousRoot, platform).map(entry => [entry[1], entry])
     : []);
   const obsolete = [...previous.keys()].filter(path => !next.some(([, dst]) => path === dst));
   for (const path of obsolete) {
@@ -104,20 +113,20 @@ function install(targetArg, platform, flags) {
   }
 
   const changes = [];
-  for (const [source, destination] of next) {
-    const from = join(sourceRoot, source);
-    const updated = readFileSync(from);
+  for (const entry of next) {
+    const destination = entry[1];
+    const updated = distributionContents(sourceRoot, entry);
     const { target, present } = targetState(targetRoot, destination);
     let current;
     if (present) {
       current = readFileSync(target);
       if (current.equals(updated)) continue;
       const baseline = previous.get(destination);
-      if (!baseline || !current.equals(readFileSync(baseline))) {
+      if (!baseline || !current.equals(distributionContents(previousRoot, baseline))) {
         throw new Error('Existing content differs: ' + destination);
       }
     }
-    changes.push({ from, destination, previous: current });
+    changes.push({ updated, destination, previous: current });
   }
 
   for (const change of changes) {

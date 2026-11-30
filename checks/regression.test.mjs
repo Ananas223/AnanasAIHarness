@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { distribution } from '../install.mjs';
+import { distribution, distributionContents } from '../install.mjs';
 import { validateHandoff } from './handoff.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -32,8 +32,8 @@ function success(result) {
 }
 
 function assertDistribution(platform, project) {
-  for (const [source, destination] of distribution(root, platform)) {
-    assert.deepEqual(readFileSync(join(project, destination)), readFileSync(join(root, source)));
+  for (const entry of distribution(root, platform)) {
+    assert.deepEqual(readFileSync(join(project, entry[1])), distributionContents(root, entry));
   }
 }
 
@@ -94,16 +94,18 @@ test('upgrade and rollback preserve initiative and reject local changes', t => {
   for (const path of ['install.mjs', 'core', 'adapters']) {
     cpSync(join(root, path), join(candidate, path), { recursive: true });
   }
-  writeFileSync(join(candidate, 'core/VERSION'), '0.2.0\n');
+  const previousVersion = readFileSync(join(root, 'core/VERSION'), 'utf8').trim();
+  const nextVersion = previousVersion + '-test';
+  writeFileSync(join(candidate, 'core/VERSION'), nextVersion + '\n');
   const documents = join(project, 'docs/agentharness/task');
   mkdirSync(documents, { recursive: true });
   const projectDoc = join(documents, 'requirements.md');
   writeFileSync(projectDoc, 'user documents');
   success(install(root, project, 'codex', '--apply'));
   success(install(candidate, project, 'codex', '--apply', '--previous', root));
-  assert.equal(readFileSync(join(project, '.agentharness/VERSION'), 'utf8').trim(), '0.2.0');
+  assert.equal(readFileSync(join(project, '.agentharness/VERSION'), 'utf8').trim(), nextVersion);
   success(install(root, project, 'codex', '--apply', '--previous', candidate));
-  assert.equal(readFileSync(join(project, '.agentharness/VERSION'), 'utf8').trim(), '0.1.0');
+  assert.equal(readFileSync(join(project, '.agentharness/VERSION'), 'utf8').trim(), previousVersion);
   assert.equal(readFileSync(projectDoc, 'utf8'), 'user documents');
   writeFileSync(join(project, '.agentharness/VERSION'), 'local edit');
   const blocked = install(candidate, project, 'codex', '--apply', '--previous', root);
