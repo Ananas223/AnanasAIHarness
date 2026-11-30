@@ -56,7 +56,7 @@ for (const platform of ['codex', 'opencode']) {
       } else if (token) {
         input.write(token[1] + '\n');
       }
-      if (line.includes('Передайте исполнителю вручную')) input.end('/quit\n');
+      if (line.includes('Запустите разработку:')) input.end('/quit\n');
     });
     input.write('Сохранять записи после обновления страницы\n');
     await main([platform, 'save-demo'], {
