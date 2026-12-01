@@ -5,6 +5,7 @@ export const roles = ['requirements', 'architect'];
 export const agentName = role => 'agentharness-flow-' + role;
 
 export function roleContext(core, role) {
+  if (role === 'developer') return readFileSync(join(core, 'agents', 'developer.md'), 'utf8').trim();
   if (!roles.includes(role)) throw new Error('Unknown role: ' + role);
   return [
     readFileSync(join(core, 'agents', role + '.md'), 'utf8').trim(),

@@ -60,6 +60,14 @@ export function verifyProfile(text, name, instructions) {
   if (profile?.mode !== 'primary' || profile.system?.trim() !== instructions.trim()) {
     throw new Error('OpenCode не загрузил ожидаемый профиль ' + name + '. Проверьте установку.');
   }
+  if (name === agentName('developer')) {
+    const rules = Array.isArray(profile.permissions) ? profile.permissions : [];
+    const barrier = rules.findLastIndex(rule => rule.action === '*' && rule.resource === '*' && rule.effect === 'deny');
+    const readActions = ['read', 'glob', 'grep'];
+    if (barrier < 0 || rules.slice(barrier + 1).some(rule => rule.effect !== 'deny' && !readActions.includes(rule.action))) {
+      throw new Error('OpenCode загрузил профиль разработки с неожиданными разрешениями. Проверьте конфигурацию.');
+    }
+  }
 }
 
 function* openCodeEvents(text) {
@@ -82,7 +90,7 @@ function openCodeError(text) {
   }
 }
 
-export function openCodeReply(text) {
+export function openCodeReply(text, parse = parseReply) {
   const error = openCodeError(text);
   if (error) throw error;
   const parts = [];
@@ -91,13 +99,13 @@ export function openCodeReply(text) {
   }
   if (!parts.length) throw new Error('OpenCode не вернул текст ответа. Проверьте модель и провайдера.');
   try {
-    return parseReply(parts.at(-1));
+    return parse(parts.at(-1));
   } catch {
-    return parseReply(parts.join('\n'));
+    return parse(parts.join('\n'));
   }
 }
 
-export async function runRole({ platform, project, core, role, model, input, signal }) {
+async function requestReply({ platform, project, core, role, model, input, signal }, parse) {
   const instructions = roleContext(core, role);
   const options = { project, input, signal };
   if (platform === 'opencode') {
@@ -105,7 +113,9 @@ export async function runRole({ platform, project, core, role, model, input, sig
     const profiles = await collect(binary, ['debug', 'agents', '--standalone'], { project, signal });
     verifyProfile(profiles, agentName(role), instructions);
     try {
-      return openCodeReply(await collect(binary, openCodeArguments(model, role), options));
+      const events = await collect(binary, openCodeArguments(model, role), options);
+      const session = [...openCodeEvents(events)].find(event => typeof event.sessionID === 'string')?.sessionID;
+      return { result: openCodeReply(events, parse), session };
     } catch (error) {
       throw (error.stdout && openCodeError(error.stdout)) || error;
     }
@@ -114,11 +124,27 @@ export async function runRole({ platform, project, core, role, model, input, sig
   const scratch = mkdtempSync(join(tmpdir(), 'agentharness-codex-'));
   const output = join(scratch, 'reply.json');
   try {
-    await collect(process.env.AGENTHARNESS_CODEX || 'codex', codexArguments(model, instructions, output), options);
+    const events = await collect(process.env.AGENTHARNESS_CODEX || 'codex', codexArguments(model, instructions, output), options);
     if (!existsSync(output)) throw new Error('Codex не вернул итоговый ответ.');
-    return parseReply(readFileSync(output, 'utf8'));
+    const session = [...openCodeEvents(events)].find(event => event.type === 'thread.started')?.thread_id;
+    return { result: parse(readFileSync(output, 'utf8')), session };
   } finally {
     if (existsSync(output)) unlinkSync(output);
     rmdirSync(scratch);
   }
+}
+
+export async function runRole(options) {
+  return (await requestReply(options, parseReply)).result;
+}
+
+export function runDevelopmentRole(options) {
+  const timeout = AbortSignal.timeout(15 * 60 * 1000);
+  return requestReply({
+    ...options, role: 'developer', signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+  }, raw => {
+    try { return JSON.parse(raw.trim()); } catch {
+      throw new Error('Агент разработки не вернул корректный JSON.');
+    }
+  });
 }

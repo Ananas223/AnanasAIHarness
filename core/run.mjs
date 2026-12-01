@@ -2,7 +2,8 @@ import { realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
-import { runRole } from './workflow/platform.mjs';
+import { runDevelopmentRole, runRole } from './workflow/platform.mjs';
+import { develop } from './workflow/development.mjs';
 import { workflowStore } from './workflow/storage.mjs';
 import {
   acceptReply, approve, initialState, makePrompt, modes, renderDocuments, reviewOptions,
@@ -30,7 +31,7 @@ function options(args) {
 }
 
 export async function main(args, { project = process.cwd(), input = process.stdin,
-  output = process.stdout, invoke = runRole, signal } = {}) {
+  output = process.stdout, invoke = runRole, invokeDeveloper = runDevelopmentRole, signal } = {}) {
   if (args.length === 1 && args[0] === '--help') {
     output.write(usage + '\n');
     return;
@@ -57,8 +58,11 @@ export async function main(args, { project = process.cwd(), input = process.stdi
     function showStatus() {
       echo('Этап: ' + state.phase + '. Документы: ' + store.dir);
       if (state.phase === 'ready') {
-        const files = Object.keys(renderDocuments(state)).filter(name => state.documents[name].status === 'approved');
-        echo('Передайте исполнителю вручную: ' + files.join(', '));
+        if (state.mode === 'Standard') echo('Запустите разработку: /develop solo или /develop orchestrate.');
+        else {
+          const files = Object.keys(renderDocuments(state)).filter(name => state.documents[name].status === 'approved');
+          echo('Передайте исполнителю вручную: ' + files.join(', '));
+        }
       }
       for (const option of reviewOptions(state)) {
         if (option.error) echo('Проверка: ' + option.error);
@@ -117,6 +121,10 @@ export async function main(args, { project = process.cwd(), input = process.stdi
             showStatus();
           } else if (text === '/retry') {
             await startArchitect();
+          } else if (/^\/develop\s+(?:solo|orchestrate)$/.test(text)) {
+            store.verify(state);
+            await develop({ project: root, core, platform, initiative, mode: text.split(/\s+/)[1], state, model,
+              invoke: invokeDeveloper, signal, output: echo });
           } else if (/^\/approve(?:-skip)?\s+[0-9a-f]{16}$/.test(text)) {
             const [command, token] = text.split(/\s+/);
             save(approve(state, token, command === '/approve-skip'));

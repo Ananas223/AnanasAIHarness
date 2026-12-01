@@ -4,7 +4,7 @@ import { join } from 'node:path';
 const requirementId = /^(?:FR|NFR|CON)-\d{3,}$/;
 const taskId = /^TASK-\d{3,}$/;
 
-function readDocument(text) {
+export function readDocument(text) {
   const content = text.replace(/^\uFEFF/, '');
   const lines = [];
   let fence = '';
@@ -33,7 +33,7 @@ function header(lines) {
   return end < 0 ? lines : lines.slice(0, end);
 }
 
-function review(lines, name) {
+export function review(lines, name) {
   const fields = header(lines);
   const get = key => field(fields, key, name);
   const revision = get('Revision');
@@ -73,13 +73,14 @@ function list(value, pattern, at) {
   return ids;
 }
 
-function validateTasks(plan, requirements, quick) {
+function inspectTasks(plan, requirements, quick) {
   const tasks = blocks(plan, taskId, quick ? 'requirements.md' : 'implementation-plan.md');
   if (quick && tasks.size !== 1) throw new Error('Quick handoff requires exactly one task');
-  const dependencies = new Map();
+  const graph = new Map();
   const covered = new Set();
   for (const [id, content] of tasks) {
-    for (const req of list(field(content, 'Requirements', id), requirementId, id)) {
+    const required = list(field(content, 'Requirements', id), requirementId, id);
+    for (const req of required) {
       if (!requirements.has(req)) throw new Error(id + ': unknown requirement ' + req);
       covered.add(req);
     }
@@ -88,19 +89,22 @@ function validateTasks(plan, requirements, quick) {
     for (const dep of deps) {
       if (!tasks.has(dep)) throw new Error(id + ': unknown dependency ' + dep);
     }
-    dependencies.set(id, deps);
+    graph.set(id, { id, requirements: required, dependencies: deps, content: content.join('\n').trim() });
   }
   const resolved = new Set();
   while (resolved.size < tasks.size) {
-    const ready = [...dependencies].filter(([id, deps]) =>
-      !resolved.has(id) && deps.every(dep => resolved.has(dep)));
+    const ready = [...graph.values()].filter(task =>
+      !resolved.has(task.id) && task.dependencies.every(dep => resolved.has(dep)));
     if (!ready.length) {
       const pending = [...tasks.keys()].filter(id => !resolved.has(id));
       throw new Error('Cyclic task dependencies block: ' + pending.join(', '));
     }
-    for (const [id] of ready) resolved.add(id);
+    for (const { id } of ready) resolved.add(id);
   }
-  return [...requirements.keys()].filter(id => !covered.has(id));
+  return {
+    tasks: [...resolved].map(id => graph.get(id)),
+    uncovered: [...requirements.keys()].filter(id => !covered.has(id)),
+  };
 }
 
 export function validateHandoff(dir) {
@@ -114,6 +118,10 @@ export function validateRequirements(text) {
 }
 
 export function validateDocuments(documents) {
+  return inspectHandoff(documents).uncovered;
+}
+
+export function inspectHandoff(documents) {
   function read(name) {
     if (!(name in documents)) throw new Error('Missing ' + name);
     return readDocument(documents[name]);
@@ -132,7 +140,7 @@ export function validateDocuments(documents) {
         throw new Error('Quick skip conflicts with approved ' + name);
       }
     }
-    return validateTasks(requirements, ids, true);
+    return { mode, ...inspectTasks(requirements, ids, true) };
   }
 
   const architecture = review(read('architecture.md'), 'architecture.md');
@@ -143,5 +151,5 @@ export function validateDocuments(documents) {
       plan.get('Architecture revision') !== architecture.revision) {
     throw new Error('Document revisions do not match');
   }
-  return validateTasks(planLines, ids, false);
+  return { mode, ...inspectTasks(planLines, ids, false) };
 }

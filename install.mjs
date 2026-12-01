@@ -39,6 +39,9 @@ export function distribution(root, platform) {
       }
     }
   }
+  if (platform !== 'codex' && stat(join(root, 'core/agents/developer.md'))) {
+    files.push(['core/agents/developer.md', '.opencode/agents/' + agentName('developer') + '.md', 'developer']);
+  }
   return files;
 }
 
