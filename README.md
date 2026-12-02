@@ -1,6 +1,8 @@
 # AnanasAIHarness
 
-AnanasAIHarness помогает согласовывать требования, проектировать архитектуру, реализовывать и независимо проверять изменения. Конвейер Standard использует Requirements, Architect, Planner, Developer, Tester и Evaluator через Codex и OpenCode V2. Согласованные документы хранятся в репозитории проекта.
+AnanasAIHarness — фреймворк для разработки ПО с помощью ИИ (AI-assisted software engineering framework) на ранней стадии развития. Он связывает согласование требований, проектирование архитектуры, планирование, реализацию и независимую проверку в один процесс.
+
+Конвейер Standard запускает Requirements, Architect, Planner, Developer, Tester и Evaluator через Codex или OpenCode V2. Согласованные документы хранятся в репозитории проекта. Работать с фреймворком можно из терминала или через локальный веб-интерфейс.
 
 ## Установка
 
