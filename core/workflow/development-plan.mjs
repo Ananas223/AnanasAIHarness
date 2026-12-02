@@ -1,10 +1,9 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
-import { inspectHandoff, readDocument, review, validateRequirements } from './handoff.mjs';
+import { blockingIssue, inspectHandoff, readDocument, review, validateRequirements } from './handoff.mjs';
 import { digest } from './state.mjs';
 
 const handoffNames = ['requirements.md', 'architecture.md', 'implementation-plan.md'];
-const noIssues = /^(?:none|closed|resolved|нет|отсутствуют|закрыты)(?:[.!]|$)/i;
 
 export function projectPath(root, path) {
   const parts = path.split('/');
@@ -37,19 +36,6 @@ function artifact(root, path, candidate) {
   const bytes = proposed === undefined ? readFileSync(location) : Buffer.from(proposed);
   const text = bytes.toString('utf8');
   return { path, text, revision: review(readDocument(text), path).revision, hash: digest(bytes) };
-}
-
-function blockers(lines) {
-  let issues = false;
-  for (const line of lines) {
-    const explicit = /^- Blocking issues:\s*(.*)$/i.exec(line);
-    if (explicit && !noIssues.test(explicit[1])) return line;
-    if (/^#{1,2}\s/.test(line)) {
-      issues = /^##\s+(?:blocking issues?|open questions?|блокирующие вопросы|открытые вопросы?)\s*$/i.test(line);
-    } else if (issues && line.trim() && !noIssues.test(line.trim().replace(/^[-*]\s+/, ''))) {
-      return line.trim();
-    }
-  }
 }
 
 function checks(lines, label, at) {
@@ -85,14 +71,14 @@ export function bundleIdentity(plan) {
 export function developmentPlan(project, initiative, state, candidate) {
   const directory = 'docs/agentharness/' + initiative;
   if (state.phase !== 'ready' || state.mode !== 'Standard') {
-    throw new Error(directory + ': разработке нужен согласованный комплект Standard. Завершите этап Architect.');
+    throw new Error(directory + ': разработке нужен согласованный комплект Standard. Завершите планирование и подтвердите комплект.');
   }
   const artifacts = handoffNames.map(name => artifact(project, directory + '/' + name, candidate));
   const content = Object.fromEntries(artifacts.map(file => [posix.basename(file.path), file.text]));
   const { mode, tasks, uncovered } = inspectHandoff(content);
   if (mode !== 'Standard') throw new Error(directory + '/requirements.md: требуется режим Standard.');
   if (uncovered.length) {
-    throw new Error(directory + '/implementation-plan.md: нет задач для ' + uncovered.join(', ') + '. Вернитесь к Architect.');
+    throw new Error(directory + '/implementation-plan.md: нет задач для ' + uncovered.join(', ') + '. Вернитесь к Planner.');
   }
 
   const paths = new Set(artifacts.map(file => file.path));
@@ -114,8 +100,8 @@ export function developmentPlan(project, initiative, state, candidate) {
   }
   for (const file of artifacts) {
     const lines = readDocument(file.text);
-    const issue = blockers(lines);
-    if (issue) throw new Error(file.path + ': открытый блокирующий вопрос «' + issue + '». Вернитесь к Architect.');
+    const issue = blockingIssue(lines);
+    if (issue) throw new Error(file.path + ': открытый блокирующий вопрос «' + issue + '».');
     for (const match of lines.join('\n').matchAll(/\]\(<?([^\s)>#]*ADR-\d{3,}\.md)(?:#[^\s)>]*)?>?\)/gi)) {
       if (/^(?:[a-z][a-z+.-]*:|\/)/i.test(match[1])) {
         throw new Error(file.path + ': обязательный ADR должен иметь локальную ссылку: ' + match[1]);

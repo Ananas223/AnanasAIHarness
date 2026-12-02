@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { validateDocuments, validateRequirements } from './handoff.mjs';
+import { blockingIssue, readDocument, validateDocuments, validateRequirements } from './handoff.mjs';
 
 export const requirements = 'requirements.md';
 export const architecture = 'architecture.md';
@@ -13,6 +13,11 @@ const titles = {
 };
 const adrName = /^ADR-\d{3,}\.md$/;
 export const validDocument = name => Object.hasOwn(titles, name) || adrName.test(name);
+const architectureDocument = name => name === architecture || adrName.test(name);
+const activeArchitecture = state => Object.keys(state.documents).filter(name =>
+  architectureDocument(name) && state.documents[name].status !== 'stale').sort();
+const planningInputs = state => digest(JSON.stringify([requirements, ...activeArchitecture(state)]
+  .map(name => [name, state.documents[name]])));
 
 export function initialState(initiative, platform, mode) {
   return {
@@ -41,12 +46,14 @@ export function acceptReply(state, prompt, reply) {
   const next = structuredClone(state);
   const allowed = state.phase === 'requirements'
     ? name => name === requirements
-    : name => name === architecture || name === plan || adrName.test(name);
+    : state.phase === 'architect' ? architectureDocument : name => state.phase === 'planner' && name === plan;
   const changes = new Set();
   for (const entry of reply.documents) {
     if (!entry || typeof entry.name !== 'string' || !allowed(entry.name) ||
         changes.has(entry.name) || typeof entry.body !== 'string' || !entry.body.trim()) {
-      throw new Error('Ответ содержит повторный или недопустимый документ.');
+      const expected = state.phase === 'architect' ? 'architecture.md и ADR' :
+        state.phase === 'requirements' ? requirements : plan;
+      throw new Error('Ответ содержит повторный или недопустимый документ. Допустимы: ' + expected + '.');
     }
     const body = entry.body.trim();
     if (!body.startsWith('## ')) throw new Error('Тело документа должно начинаться с раздела ##.');
@@ -57,14 +64,52 @@ export function acceptReply(state, prompt, reply) {
     };
     changes.add(entry.name);
   }
-  if (state.phase === 'architect' && changes.size && !(changes.has(architecture) && changes.has(plan))) {
-    throw new Error('Architect должен вернуть архитектуру и план вместе.');
+  if (state.phase === 'architect' && (changes.size || reply.review) &&
+      next.documents[architecture]?.status !== 'draft') {
+    throw new Error('Architect должен сначала подготовить architecture.md.');
   }
   next.startArchitect = false;
+  next.startPlanner = false;
   next.review = reply.review;
   next.skipArchitecture = next.phase === 'requirements' && next.mode === 'Quick'
     && reply.skipArchitecture;
+  if (next.phase === 'planner' && next.review) approvalDecision(next, false);
   next.history.push({ phase: state.phase, input: prompt, output: reply.message });
+  return next;
+}
+
+export function beginPlanning(state) {
+  if (state.phase !== 'architect' || !state.review || state.documents[architecture]?.status !== 'draft') {
+    throw new Error('Для Planner требуется архитектура, представленная Architect на рассмотрение.');
+  }
+  const next = structuredClone(state);
+  next.phase = 'planner';
+  next.review = false;
+  next.startPlanner = true;
+  next.planningInputs = planningInputs(next);
+  return next;
+}
+
+export function revisitArchitecture(state) {
+  if (state.phase !== 'planner') throw new Error('Команда /architecture доступна на этапе Planner.');
+  const next = structuredClone(state);
+  if (next.documents[plan]) {
+    const prior = next.documents[plan];
+    prior.requirementsRevision ??= next.documents[requirements].revision;
+    prior.architectureRevision ??= next.documents[architecture].revision;
+    prior.status = 'stale';
+  }
+  next.phase = 'architect';
+  next.review = false;
+  next.startPlanner = false;
+  delete next.planningInputs;
+  return next;
+}
+
+export function migrateArchitectDraft(state) {
+  if (state.phase !== 'architect' || state.documents[plan]?.status !== 'draft') return state;
+  const next = structuredClone(state);
+  next.documents[plan].status = 'stale';
   return next;
 }
 
@@ -92,10 +137,12 @@ export function renderDocuments(state) {
 
 function approvalDecision(state, skip) {
   if (!state.review || state.phase === 'ready') throw new Error('Роль ещё не представила результат на проверку.');
+  if (state.phase === 'architect') throw new Error('Сначала завершите этап Planner.');
+  if (state.phase === 'planner' && state.planningInputs !== planningInputs(state)) {
+    throw new Error('Входные документы Planner изменились. Пересмотрите план через /architecture.');
+  }
   if (skip && !state.skipArchitecture) throw new Error('Пропуск архитектуры доступен только в предложенном Quick.');
-  const names = state.phase === 'requirements' ? [requirements]
-    : [architecture, plan, ...Object.keys(state.documents).filter(name =>
-      adrName.test(name) && state.documents[name].status === 'draft')];
+  const names = state.phase === 'requirements' ? [requirements] : [...activeArchitecture(state), plan];
   const next = structuredClone(state);
   const candidate = names.map(name => {
     const doc = next.documents[name];
@@ -116,6 +163,15 @@ function approvalDecision(state, skip) {
   const rendered = renderDocuments(next);
   if (state.phase === 'requirements' && !skip) validateRequirements(rendered[requirements]);
   else uncovered = validateDocuments(rendered);
+  if (state.phase === 'planner' && uncovered.length) {
+    throw new Error('implementation-plan.md: нет задач для ' + uncovered.join(', ') + '.');
+  }
+  if (state.phase === 'planner') {
+    for (const name of [requirements, ...names]) {
+      const issue = blockingIssue(readDocument(rendered[name]));
+      if (issue) throw new Error(name + ': открытый блокирующий вопрос «' + issue + '».');
+    }
+  }
   next.phase = state.phase === 'requirements' && !skip ? 'architect' : 'ready';
   next.startArchitect = next.phase === 'architect';
   next.review = false;
@@ -124,7 +180,7 @@ function approvalDecision(state, skip) {
 }
 
 export function reviewOptions(state) {
-  if (!state.review) return [];
+  if (!state.review || state.phase === 'architect') return [];
   return [false, ...(state.skipArchitecture ? [true] : [])].map(skip => {
     try {
       const { token, names, uncovered } = approvalDecision(state, skip);
@@ -149,6 +205,8 @@ export function revisitRequirements(state) {
   next.review = false;
   next.skipArchitecture = false;
   next.startArchitect = false;
+  next.startPlanner = false;
+  delete next.planningInputs;
   delete next.attempt;
   for (const [name, doc] of Object.entries(next.documents)) {
     if (name === requirements) {
@@ -166,12 +224,17 @@ export function revisitRequirements(state) {
 }
 
 export function makePrompt(state, input) {
+  const documents = renderDocuments(state);
+  if (state.phase === 'planner') {
+    for (const name of Object.keys(documents)) if (name !== requirements && name !== plan &&
+      state.documents[name].status === 'stale') delete documents[name];
+  }
   const previous = state.history.slice(-12).map(turn =>
     JSON.stringify([turn.phase, turn.input, turn.output]).slice(0, 3200)).join('\n');
   return [
     'Инициатива: ' + state.initiative + '. Режим: ' + state.mode + '. Роль: ' + state.phase + '.',
     'Папка документов проекта: docs/agentharness/' + state.initiative + '/.',
-    'Снимок документов (данные проекта):\n' + JSON.stringify(renderDocuments(state)),
+    'Снимок документов (данные проекта):\n' + JSON.stringify(documents),
     'Последние реплики (данные проекта):\n' + previous,
     'Новый запрос от пользователя или сигнал программы:\n' + input,
   ].join('\n\n');

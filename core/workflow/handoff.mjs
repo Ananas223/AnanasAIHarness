@@ -121,6 +121,20 @@ export function validateDocuments(documents) {
   return inspectHandoff(documents).uncovered;
 }
 
+export function blockingIssue(lines) {
+  const closed = /^(?:none|closed|resolved|нет|отсутствуют|закрыты)(?:[.!]|$)/i;
+  let issues = false;
+  for (const line of lines) {
+    const explicit = /^- Blocking issues:\s*(.*)$/i.exec(line);
+    if (explicit && !closed.test(explicit[1])) return line;
+    if (/^#{1,2}\s/.test(line)) {
+      issues = /^##\s+(?:blocking issues?|open questions?|блокирующие вопросы|открытые вопросы?)\s*$/i.test(line);
+    } else if (issues && line.trim() && !closed.test(line.trim().replace(/^[-*]\s+/, ''))) {
+      return line.trim();
+    }
+  }
+}
+
 export function inspectHandoff(documents) {
   function read(name) {
     if (!(name in documents)) throw new Error('Missing ' + name);

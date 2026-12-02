@@ -66,7 +66,7 @@ function taskChanges(task, response) {
 }
 
 export async function develop({ project, core, platform, initiative, mode, state, model, invoke,
-  invokeTester = runTesterRole, invokeEvaluator = runEvaluatorRole, signal, output, id = randomUUID(), bundle }) {
+  invokeTester = runTesterRole, invokeEvaluator = runEvaluatorRole, signal, output, id = randomUUID(), bundle, onEvent }) {
   const path = projectPath(project, reportDirectory + '/' + id + '.json');
   mkdirSync(dirname(path), { recursive: true });
   const lock = join(dirname(path), 'apply.lock');
@@ -77,6 +77,9 @@ export async function develop({ project, core, platform, initiative, mode, state
   const stages = { developer: { status: 'waiting' }, tester: { status: 'waiting' }, evaluator: { status: 'waiting' } };
   const report = { id, initiative, platform, mode, status: 'running', tasks: [], stages };
   const save = () => saveReport(path, report);
+  const notify = (role, status) => onEvent?.({ type: 'stage', role, status });
+  const showReport = () => onEvent?.({ type: 'file', path: reportDirectory + '/' + id + '.json',
+    content: JSON.stringify(report, null, 2) + '\n', status: 'report' });
   let active;
   let stage = 'developer';
   try {
@@ -94,6 +97,7 @@ export async function develop({ project, core, platform, initiative, mode, state
     const records = new Map(report.tasks.map(task => [task.id, task]));
     const sessions = new Set();
     stages.developer.status = 'running';
+    notify('developer', 'running');
     save();
     output('Разработка: ' + plan.directory + ' / ' + platform + ' / ' + mode + '.');
     output('Отчёт: ' + path);
@@ -148,7 +152,14 @@ export async function develop({ project, core, platform, initiative, mode, state
         active.session = execution.session;
         response = execution.result;
       } else active.session = solo.session;
-      active.paths = workspace.apply(taskChanges(task, response));
+      const changes = taskChanges(task, response);
+      active.paths = workspace.apply(changes);
+      if (onEvent) {
+        const changed = new Set(active.paths);
+        for (const { path, content } of changes) if (changed.has(path)) {
+          onEvent({ type: 'file', path, content, status: 'staged' });
+        }
+      }
       if (active.session) sessions.add(active.session);
       if (typeof response.verification?.evidence === 'string') {
         active.observation = { status: response.verification.status, evidence: response.verification.evidence };
@@ -163,12 +174,14 @@ export async function develop({ project, core, platform, initiative, mode, state
     }
 
     stages.developer.status = 'completed';
+    notify('developer', 'completed');
     const manifest = workspace.snapshot();
     report.manifest = manifest;
     const identity = { runId: id, snapshotId: manifest.snapshotId, documents: manifest.documents };
     const checks = [...plan.tasks.flatMap(task => task.verification), ...plan.integration];
     stage = 'tester';
     stages.tester.status = 'running';
+    notify('tester', 'running');
     save();
     output('Выполняется Tester…');
     const commandEvidence = await registry.run(manifest, checks, 'final');
@@ -187,14 +200,17 @@ export async function develop({ project, core, platform, initiative, mode, state
     }
     report.testerReport = validateTester(await assess('tester', invokeTester, details), context);
     stages.tester.status = 'completed';
+    notify('tester', 'completed');
     stage = 'evaluator';
     stages.evaluator.status = 'running';
+    notify('evaluator', 'running');
     save();
     output('Выполняется Evaluator…');
     report.evaluatorReport = validateEvaluator(
       await assess('evaluator', invokeEvaluator, { ...details, testerReport: report.testerReport }),
       { ...context, testerReport: report.testerReport });
     stages.evaluator.status = 'completed';
+    notify('evaluator', 'completed');
     stage = undefined;
     report.integration = report.testerReport.checks.filter(item => plan.integration.some(check => check.id === item.id));
     const missingCheck = report.testerReport.checks.find(item => item.status !== 'passed');
@@ -210,6 +226,7 @@ export async function develop({ project, core, platform, initiative, mode, state
       report.publishIntent = intent;
       save();
     });
+    onEvent?.({ type: 'publication', paths: report.paths, status: 'completed' });
     report.status = 'completed';
     try {
       workspace.close();
@@ -218,13 +235,16 @@ export async function develop({ project, core, platform, initiative, mode, state
       report.cleanup = error.message;
     }
     save();
+    showReport();
     output('Разработка завершена. Отчёт: ' + path);
   } catch (error) {
     report.status = 'incomplete';
     report.reason = error.message;
     if (stage) Object.assign(stages[stage], { status: 'blocked', reason: error.message });
-    for (const entry of Object.values(stages)) if (entry.status === 'waiting') {
+    if (stage) notify(stage, 'blocked');
+    for (const [role, entry] of Object.entries(stages)) if (entry.status === 'waiting') {
       Object.assign(entry, { status: 'skipped', reason: 'Не завершён предыдущий этап.' });
+      notify(role, 'skipped');
     }
     if (active) Object.assign(active, { status: 'blocked', reason: error.message });
     for (const task of report.tasks) {
@@ -235,6 +255,8 @@ export async function develop({ project, core, platform, initiative, mode, state
       }
     }
     save();
+    onEvent?.({ type: 'publication', paths: [], status: 'incomplete' });
+    showReport();
     output('Разработка остановлена. Отчёт: ' + path);
     throw error;
   } finally {

@@ -46,7 +46,7 @@ test('install preview, both adapters, allowlisted files and idempotence', t => {
   assert.equal(existsSync(join(project, 'docs')), false);
   assert.equal(existsSync(join(project, 'checks')), false);
   assert.equal(existsSync(join(project, 'install.mjs')), false);
-  for (const role of ['requirements', 'architect']) {
+  for (const role of ['requirements', 'architect', 'planner']) {
     const name = 'agentharness-' + role;
     const skill = readFileSync(join(project, '.agents/skills', name, 'SKILL.md'), 'utf8');
     const agent = readFileSync(join(project, '.opencode/agents', name + '.md'), 'utf8');

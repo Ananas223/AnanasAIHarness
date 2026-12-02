@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { acceptReply, approve, initialState, renderDocuments, reviewOptions } from '../core/workflow/state.mjs';
+import { acceptReply, approve, beginPlanning, initialState, renderDocuments, reviewOptions } from '../core/workflow/state.mjs';
 import { workflowStore } from '../core/workflow/storage.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -15,6 +15,7 @@ const reply = documents => ({ message: 'Review', documents, review: true });
 
 export async function pipelineFixture(t, platform, {
   legacy = '', commands = true, integrationProgram, corrupt = false, invalidFirstAssignment = false,
+  failFirstPlanning = false,
 } = {}) {
   const parent = realpathSync(tmpdir());
   const project = mkdtempSync(join(parent, 'standard-pipeline-'));
@@ -44,7 +45,8 @@ export async function pipelineFixture(t, platform, {
   const initial = initialState(initiative, platform, 'Standard');
   const draft = acceptReply(initial, 'Fixture', reply([requirement]));
   const designing = approve(draft, reviewOptions(draft)[0].token);
-  const drafts = acceptReply(designing, 'Design', reply([architecture, plan]));
+  const drafts = acceptReply(beginPlanning(acceptReply(designing, 'Design', reply([architecture]))),
+    'Plan', reply([plan]));
   const state = approve(drafts, reviewOptions(drafts)[0].token);
   const documents = join(project, 'docs/agentharness', initiative);
   const statePath = join(project, '.agentharness/local', initiative + '.json');
@@ -56,10 +58,7 @@ export async function pipelineFixture(t, platform, {
     for (const [name, content] of Object.entries(renderDocuments(state))) writeFileSync(join(documents, name), content);
   }
   const calls = [];
-  const input = new PassThrough();
-  const output = new PassThrough();
-  output.setEncoding('utf8');
-  let transcript = '';
+  let planningFailed = false;
   function report() {
     const current = JSON.parse(readFileSync(statePath, 'utf8')).attempt;
     return JSON.parse(readFileSync(join(reportDir, current.id + '.json'), 'utf8'));
@@ -78,7 +77,11 @@ export async function pipelineFixture(t, platform, {
   const clients = {
     async invoke({ role }) {
       calls.push(role);
-      return reply(role === 'requirements' ? [requirement] : [architecture, plan]);
+      if (role === 'planner' && failFirstPlanning && !planningFailed) {
+        planningFailed = true;
+        throw new Error('Planner fixture unavailable');
+      }
+      return reply([{ requirements: requirement, architect: architecture, planner: plan }[role]]);
     },
     invokeDeveloper: fake('developer', ({ operation, correction }) => {
       if (operation === 'assign') return { assignments: invalidFirstAssignment && !correction ? [] : ['TASK-001'] };
@@ -100,10 +103,17 @@ export async function pipelineFixture(t, platform, {
           explanation: 'Assessed.', evidence: passed ? testerReport.checks.map(check => 'tester:' + check.id) : [] }] };
     }),
   };
-  async function run(onLine, initialInput = '') {
-    output.on('data', line => { transcript += line; onLine(line, input); });
-    if (initialInput) input.write(initialInput);
-    await main([platform, initiative], { project, input, output, ...clients });
+  async function run(onLine, initialInput = '', onEvent) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    output.setEncoding('utf8');
+    let transcript = '';
+    const encode = onEvent ? text => text.split('\n').filter(Boolean)
+      .map(text => JSON.stringify({ text }) + '\n').join('') : text => text;
+    const commands = { write: text => input.write(encode(text)), end: text => input.end(encode(text)) };
+    output.on('data', line => { transcript += line; onLine(line, commands); });
+    if (initialInput) commands.write(initialInput);
+    await main([platform, initiative], { project, input, output, onEvent, ...clients });
     return transcript;
   }
   return { project, statePath, documents, report, calls, run };
