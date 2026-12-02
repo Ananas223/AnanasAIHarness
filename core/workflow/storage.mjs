@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { digest, renderDocuments, validDocument } from './state.mjs';
+import { digest, migrateArchitectDraft, renderDocuments, validDocument } from './state.mjs';
 import { inspectHandoff, readDocument, review } from './handoff.mjs';
 import { acquireLocalLock } from './local-lock.mjs';
 
@@ -102,7 +102,9 @@ export function workflowStore(project, initiative) {
       save(state);
     }
     verify(state);
-    return state;
+    const migrated = migrateArchitectDraft(state);
+    if (migrated !== state) commit(migrated, state);
+    return migrated;
   }
 
   function commit(next, prior) {

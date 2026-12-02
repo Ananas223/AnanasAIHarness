@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { projectPath } from './development-plan.mjs';
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
-const owners = { defect: 'developer', coverage: 'developer', criterion: 'requirements', plan: 'architect' };
+const owners = { defect: 'developer', coverage: 'developer', criterion: 'requirements', plan: 'planner' };
 
 function requireValid(condition, message) {
   if (!condition) throw new Error(message);

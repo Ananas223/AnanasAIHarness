@@ -24,7 +24,7 @@ function fixture(t) {
     evidence: ['O-1'], explanation: 'The result differs in the uncovered case.' }], observations: [observation],
   findings: [
     { kind: 'criterion', owner: 'requirements', ids: ['FR-001'], evidence: ['O-1'], detail: 'Clarify the required value.' },
-    { kind: 'plan', owner: 'architect', ids: ['FR-001'], evidence: ['O-1'], detail: 'The plan omits the case.' },
+    { kind: 'plan', owner: 'planner', ids: ['FR-001'], evidence: ['O-1'], detail: 'The plan omits the case.' },
   ] };
   return { context: { identity, manifest, directory, criteria, checks, commandEvidence }, tester, evaluator };
 }
@@ -36,7 +36,7 @@ test('passing tests and an uncovered requirement have distinct owners and conclu
   assert.equal(testerReport.findings[0].owner, 'developer');
   const assessment = validateEvaluator(evaluator, { ...context, testerReport });
   assert.equal(assessment.criteria[0].status, 'mismatch');
-  assert.deepEqual(assessment.findings.map(item => item.owner), ['requirements', 'architect']);
+  assert.deepEqual(assessment.findings.map(item => item.owner), ['requirements', 'planner']);
 });
 
 for (const status of ['failed', 'unavailable']) {

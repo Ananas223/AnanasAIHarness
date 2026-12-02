@@ -28,13 +28,16 @@ export function distribution(root, platform) {
   const files = coreFiles(root);
   for (const role of roles) {
     const name = 'agentharness-' + role;
-    if (platform !== 'opencode') {
-      files.push(['adapters/codex/' + name + '/SKILL.md', '.agents/skills/' + name + '/SKILL.md']);
+    const codex = 'adapters/codex/' + name + '/SKILL.md';
+    const openCode = 'adapters/opencode/' + name + '.md';
+    const instructions = 'core/agents/' + role + '.md';
+    if (platform !== 'opencode' && stat(join(root, codex))) {
+      files.push([codex, '.agents/skills/' + name + '/SKILL.md']);
     }
     if (platform !== 'codex') {
-      files.push(['adapters/opencode/' + name + '.md', '.opencode/agents/' + name + '.md']);
-      if (stat(join(root, 'core/workflow/role-context.mjs'))) {
-        files.push(['core/agents/' + role + '.md', '.opencode/agents/' + agentName(role) + '.md', role]);
+      if (stat(join(root, openCode))) files.push([openCode, '.opencode/agents/' + name + '.md']);
+      if (stat(join(root, instructions)) && stat(join(root, 'core/workflow/role-context.mjs'))) {
+        files.push([instructions, '.opencode/agents/' + agentName(role) + '.md', role]);
       }
     }
   }

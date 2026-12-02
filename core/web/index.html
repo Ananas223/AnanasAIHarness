@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AnanasAIHarness</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand"><span class="mark" aria-hidden="true">&gt;_</span><h1>AnanasAIHarness</h1></div>
+    <div class="connection" id="connection" role="status">Подключение…</div>
+  </header>
+  <main>
+    <section class="pipeline" aria-labelledby="initiative">
+      <div class="pipeline-head">
+        <h2 id="initiative">Инициатива</h2>
+        <span id="platform" class="muted"></span>
+      </div>
+      <ol id="flow" aria-label="Этапы конвейера"></ol>
+    </section>
+    <div class="layout">
+      <section class="panel terminal" aria-labelledby="dialogue-title">
+        <header class="panel-header">
+          <h2 id="dialogue-title">Диалог</h2>
+          <button id="status" class="quiet" type="button">/status</button>
+        </header>
+        <div id="messages" class="messages" role="log" aria-label="Журнал диалога" tabindex="0"></div>
+        <div id="approvals" class="approvals" hidden></div>
+        <form id="composer" class="composer">
+          <label for="input"><span class="prompt" aria-hidden="true">&gt;</span><span id="recipient">Ожидание агента</span></label>
+          <div class="input-row">
+            <textarea id="input" rows="3" maxlength="16000" placeholder="Сообщение или команда…" required></textarea>
+            <button id="send" type="submit">Отправить</button>
+          </div>
+          <p id="input-error" role="status" hidden></p>
+        </form>
+      </section>
+      <section class="panel files" aria-labelledby="files-title">
+        <header class="panel-header">
+          <h2 id="files-title">Файлы инициативы</h2>
+          <span id="file-count" class="muted"></span>
+        </header>
+        <div class="file-list" id="file-list"><p class="empty">Файлы появятся после первого ответа агента.</p></div>
+        <div class="file-heading" id="file-heading" hidden></div>
+        <pre id="file-content" tabindex="0">Выбери файл, чтобы открыть содержимое.</pre>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

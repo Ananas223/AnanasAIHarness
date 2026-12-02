@@ -7,7 +7,8 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import {
-  acceptReply, approve, initialState, renderDocuments, reviewOptions, revisitRequirements,
+  acceptReply, approve, beginPlanning, initialState, renderDocuments, reviewOptions, revisitArchitecture,
+  revisitRequirements,
 } from '../core/workflow/state.mjs';
 import { codexArguments, openCodeArguments, openCodeReply, verifyProfile } from '../core/workflow/platform.mjs';
 import { roleContext } from '../core/workflow/role-context.mjs';
@@ -56,6 +57,7 @@ for (const platform of ['codex', 'opencode']) {
       } else if (token) {
         input.write(token[1] + '\n');
       }
+      if (line.includes('Чтобы запустить Planner')) input.write('/plan\n');
       if (line.includes('Передайте исполнителю вручную')) input.end('/quit\n');
     });
     input.write('Сохранять записи после обновления страницы\n');
@@ -68,10 +70,10 @@ for (const platform of ['codex', 'opencode']) {
         if (role === 'requirements') return reply([req]);
         assert.match(readFileSync(join(files, 'requirements.md'), 'utf8'), /Status: approved/);
         assert.match(prompt, /Status: approved/);
-        return reply([arch, plan]);
+        return reply(role === 'architect' ? [arch] : [plan]);
       },
     });
-    assert.deepEqual(calls, ['requirements', 'architect']);
+    assert.deepEqual(calls, ['requirements', 'architect', 'planner']);
     const state = JSON.parse(readFileSync(join(project, '.agentharness/local/save-demo.json'), 'utf8'));
     assert.equal(state.phase, 'ready');
     assert.equal(state.documents['implementation-plan.md'].status, 'approved');
@@ -86,7 +88,10 @@ test('wrong role, changed revision and stale architecture cannot pass', () => {
   const changed = acceptReply(original, 'Change', reply([{ ...req, body: req.body + '\n\nUpdated.' }]));
   assert.throws(() => approve(changed, old), /Код не совпадает/);
   const designing = approve(changed, reviewOptions(changed)[0].token);
-  const drafted = acceptReply(designing, 'Design', reply([arch, plan]));
+  assert.throws(() => acceptReply(designing, 'Design', reply([arch, plan])), /Допустимы: architecture.md и ADR/);
+  const planning = beginPlanning(acceptReply(designing, 'Design', reply([arch])));
+  assert.throws(() => acceptReply(planning, 'Plan', reply([arch, plan])), /Допустимы: implementation-plan.md/);
+  const drafted = acceptReply(planning, 'Plan', reply([plan]));
   const revisited = revisitRequirements(drafted);
   const files = renderDocuments(revisited);
   assert.match(files['architecture.md'], /Status: stale/);
@@ -104,6 +109,47 @@ test('Quick skips Architect only with its specific code and a valid local task',
   const handoff = approve(draft, skip.token, true);
   assert.equal(handoff.phase, 'ready');
   assert.match(renderDocuments(handoff)['requirements.md'], /Architecture: skipped/);
+});
+
+test('Planner blocks unresolved work and a changed architecture invalidates the previous approval', () => {
+  const draft = acceptReply(initialState('demo', 'codex', 'Standard'), 'Idea', reply([req]));
+  const architect = approve(draft, reviewOptions(draft)[0].token);
+  const designing = acceptReply(architect, 'Design', reply([arch]));
+  const planning = beginPlanning(designing);
+  assert.throws(() => acceptReply(planning, 'Plan', reply([{
+    ...plan, body: plan.body + '\n\n## Readiness\n- Blocking issues: FR-001 needs a decision',
+  }])), /implementation-plan.md.*FR-001/);
+  assert.equal(planning.documents[plan.name], undefined);
+
+  const planned = acceptReply(planning, 'Plan', reply([plan]));
+  const previousToken = reviewOptions(planned)[0].token;
+  const revised = acceptReply(revisitArchitecture(planned), 'Update persistence', reply([{
+    ...arch, body: arch.body + '\n\nUse a local store.',
+  }]));
+  assert.match(renderDocuments(revised)['implementation-plan.md'], /Status: stale/);
+  const replanned = acceptReply(beginPlanning(revised), 'Update plan', reply([plan]));
+  assert.throws(() => approve(replanned, previousToken), /Код не совпадает/);
+  assert.match(renderDocuments(approve(replanned, reviewOptions(replanned)[0].token))
+    ['implementation-plan.md'], /Architecture revision: 2/);
+});
+
+test('a legacy Architect draft keeps its architecture and retires the old draft plan', t => {
+  const project = temporary(t);
+  const draft = acceptReply(initialState('legacy', 'codex', 'Standard'), 'Idea', reply([req]));
+  const architect = approve(draft, reviewOptions(draft)[0].token);
+  const legacy = acceptReply(architect, 'Design', reply([arch]));
+  legacy.documents[plan.name] = { revision: 1, body: plan.body, status: 'draft' };
+  const store = workflowStore(project, 'legacy');
+  try {
+    store.commit(legacy);
+    const migrated = store.load();
+    assert.equal(migrated.documents[plan.name].status, 'stale');
+    assert.deepEqual(migrated.documents[arch.name], legacy.documents[arch.name]);
+    assert.deepEqual(store.load(), migrated);
+    assert.equal(beginPlanning(migrated).phase, 'planner');
+  } finally {
+    store.close();
+  }
 });
 
 test('approval is rejected if a file was edited externally', t => {

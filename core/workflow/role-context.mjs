@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export const roles = ['requirements', 'architect'];
+export const roles = ['requirements', 'architect', 'planner'];
 export const reviewRoles = ['tester', 'evaluator'];
 export const agentName = role => 'agentharness-flow-' + role;
 

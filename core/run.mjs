@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,8 +8,8 @@ import { develop, developmentReport, retryDisposition } from './workflow/develop
 import { bundleIdentity, developmentPlan } from './workflow/development-plan.mjs';
 import { workflowStore } from './workflow/storage.mjs';
 import {
-  acceptReply, approve, digest, initialState, makePrompt, modes, renderDocuments, reviewOptions,
-  revisitRequirements,
+  acceptReply, approve, beginPlanning, digest, initialState, makePrompt, modes, renderDocuments, reviewOptions,
+  revisitArchitecture, revisitRequirements,
 } from './workflow/state.mjs';
 
 const core = dirname(fileURLToPath(import.meta.url));
@@ -34,7 +35,7 @@ function options(args) {
 
 export async function main(args, { project = process.cwd(), input = process.stdin,
   output = process.stdout, invoke = runRole, invokeDeveloper = runDevelopmentRole, invokeTester,
-  invokeEvaluator, signal } = {}) {
+  invokeEvaluator, signal, onEvent, requestShutdown } = {}) {
   if (args.length === 1 && args[0] === '--help') {
     output.write(usage + '\n');
     return;
@@ -52,10 +53,18 @@ export async function main(args, { project = process.cwd(), input = process.stdi
       throw new Error('Инициатива открыта в ' + state.platform + ' / ' + state.mode + '. Используйте прежние параметры.');
     }
     state ??= initialState(initiative, platform, mode ?? 'Standard');
+    const event = (type, data = {}) => onEvent?.({ type, ...data });
+    function emitDocuments() {
+      if (!onEvent) return;
+      for (const [name, content] of Object.entries(renderDocuments(state))) {
+        event('file', { path: 'docs/agentharness/' + initiative + '/' + name, content, status: 'document' });
+      }
+    }
 
     function save(next) {
       store.commit(next, state);
       state = next;
+      emitDocuments();
     }
 
     function standardDecision(executionMode) {
@@ -64,7 +73,7 @@ export async function main(args, { project = process.cwd(), input = process.stdi
       }
       let next = state;
       let candidate;
-      const option = state.phase === 'architect' && reviewOptions(state)[0];
+      const option = state.phase === 'planner' && reviewOptions(state)[0];
       if (option) {
         if (option.error) throw new Error(option.error);
         next = approve(state, option.token);
@@ -78,12 +87,13 @@ export async function main(args, { project = process.cwd(), input = process.stdi
     async function startDevelopment(next, executionMode, bundle) {
       const attempt = { id: randomUUID(), mode: executionMode, bundle };
       save({ ...next, attempt });
+      event('phase', { phase: 'ready', attempt });
       await develop({ project: root, core, platform, initiative, mode: executionMode, state, model,
-        invoke: invokeDeveloper, invokeTester, invokeEvaluator, signal, output: echo, ...attempt });
+        invoke: invokeDeveloper, invokeTester, invokeEvaluator, signal, output: echo, onEvent, ...attempt });
     }
 
     async function retry() {
-      if (!state.attempt) return startArchitect();
+      if (!state.attempt) return advanceDesign();
       const { id, mode: executionMode, bundle } = state.attempt;
       store.verify(state);
       const previous = developmentReport(root, id);
@@ -100,8 +110,10 @@ export async function main(args, { project = process.cwd(), input = process.stdi
     }
 
     function showStatus() {
+      event('phase', { phase: state.phase, attempt: state.attempt ?? null,
+        skippedDesign: Boolean(state.documents['requirements.md']?.skipped) });
       echo('Этап: ' + state.phase + '. Документы: ' + store.dir);
-      if (state.mode === 'Standard' && (state.phase === 'ready' || (state.phase === 'architect' && state.review))) {
+      if (state.mode === 'Standard' && (state.phase === 'ready' || (state.phase === 'planner' && state.review))) {
         if (state.attempt) {
           const previous = developmentReport(root, state.attempt.id);
           echo('Попытка ' + state.attempt.id + ': ' + (previous?.status ?? 'awaiting-start') + '. /retry проверяет возможность повтора.');
@@ -110,8 +122,10 @@ export async function main(args, { project = process.cwd(), input = process.stdi
         try {
           for (const executionMode of executionModes) {
             const decision = standardDecision(executionMode);
+            const command = '/approve ' + decision.token + ' ' + executionMode;
+            event('approval', { command, mode: executionMode, files: decision.names });
             echo('Проверьте ' + (decision.names?.join(', ') ?? 'согласованный комплект') +
-              '. Затем /approve ' + decision.token + ' ' + executionMode);
+              '. Затем ' + command);
           }
           if (state.phase === 'ready' && !state.portableDocuments) {
             echo('Для локального комплекта 0.2.0 доступны /develop solo и /develop orchestrate.');
@@ -128,28 +142,48 @@ export async function main(args, { project = process.cwd(), input = process.stdi
       for (const option of reviewOptions(state)) {
         if (option.error) echo('Проверка: ' + option.error);
         else {
-          echo('Проверьте ' + option.names.join(', ') + '. Затем ' +
-            (option.skip ? '/approve-skip ' : '/approve ') + option.token);
+          const command = (option.skip ? '/approve-skip ' : '/approve ') + option.token;
+          event('approval', { command, files: option.names });
+          echo('Проверьте ' + option.names.join(', ') + '. Затем ' + command);
           if (option.uncovered.length) echo('Проверьте непокрытые требования: ' + option.uncovered.join(', '));
         }
       }
+      if (state.phase === 'architect' && state.review && state.mode !== 'Standard') {
+        echo('Архитектура готова к передаче. Чтобы запустить Planner, введите /plan.');
+      }
+      if (state.phase === 'planner' && state.startPlanner) echo('Planner ожидает запуска. При ошибке используйте /retry.');
       if (state.startArchitect) echo('Архитектурный этап ожидает запуска. При ошибке используйте /retry.');
     }
 
     async function turn(text) {
       store.verify(state);
+      const role = state.phase;
+      event('stage', { role, status: 'running' });
       echo('Выполняется ' + state.phase + ' в ' + platform + '…');
-      const reply = await invoke({
-        platform, project: root, core, role: state.phase, model, input: makePrompt(state, text), signal,
-      });
-      save(acceptReply(state, text, reply));
-      echo(reply.message);
-      showStatus();
+      try {
+        const reply = await invoke({
+          platform, project: root, core, role, model, input: makePrompt(state, text), signal,
+        });
+        save(acceptReply(state, text, reply));
+        echo(reply.message);
+        event('stage', { role, status: state.review ? 'completed' : 'waiting' });
+        showStatus();
+      } catch (error) {
+        event('stage', { role, status: 'blocked' });
+        throw error;
+      }
     }
 
-    async function startArchitect() {
+    async function advanceDesign({ reopening = false } = {}) {
+      if (reopening && state.phase === 'planner') return;
       if (state.startArchitect) await turn('Начни этап Architect по согласованным требованиям. ' +
-        'Подготовь черновики архитектуры и плана или перечисли блокирующие вопросы.');
+        'Подготовь архитектуру и необходимые ADR или перечисли блокирующие вопросы.');
+      if (state.mode === 'Standard' && state.phase === 'architect' && state.review) {
+        save(beginPlanning(state));
+        showStatus();
+      }
+      if (state.startPlanner) await turn('Начни этап Planner по согласованным требованиям и текущей архитектуре. ' +
+        'Подготовь проверяемый граф работ или укажи блокирующий вопрос и его владельца.');
     }
 
     async function report(action) {
@@ -163,15 +197,28 @@ export async function main(args, { project = process.cwd(), input = process.stdi
     reader = createInterface({ input });
     const lines = reader[Symbol.asyncIterator]();
     const abort = () => reader.close();
+    if (requestShutdown) reader.on('line', raw => {
+      try { if (JSON.parse(raw).control === 'shutdown') requestShutdown(); } catch { /* Input validation happens in the loop. */ }
+    });
     signal?.addEventListener('abort', abort, { once: true });
     try {
       echo('AnanasAIHarness / ' + initiative + ' / ' + state.mode);
-      echo('Опишите задачу или ответьте роли. Команды: /status, /requirements, /retry, /quit.');
+      event('init', { initiative, platform, mode: state.mode, phase: state.phase });
+      emitDocuments();
+      echo('Опишите задачу или ответьте роли. Команды: /status, /requirements, /architecture, /plan, /retry, /quit.');
       showStatus();
-      await report(startArchitect);
+      await report(() => advanceDesign({ reopening: true }));
+      event('idle');
       for await (const raw of lines) {
         if (signal?.aborted) break;
-        const text = raw.trim();
+        let text;
+        try {
+          text = (onEvent ? JSON.parse(raw).text : raw).trim();
+        } catch {
+          echo('Ошибка: ожидается JSON с полем text.');
+          event('idle');
+          continue;
+        }
         if (!text) continue;
         if (text === '/quit') break;
         await report(async () => {
@@ -181,6 +228,14 @@ export async function main(args, { project = process.cwd(), input = process.stdi
           } else if (text === '/requirements') {
             save(revisitRequirements(state));
             showStatus();
+          } else if (text === '/architecture') {
+            save(revisitArchitecture(state));
+            showStatus();
+          } else if (text === '/plan') {
+            if (state.mode === 'Standard') throw new Error('В Standard Planner запускается автоматически.');
+            save(beginPlanning(state));
+            showStatus();
+            await advanceDesign();
           } else if (text === '/retry') {
             await retry();
           } else if (/^\/approve\s+[0-9a-f]{16}\s+(solo|orchestrate)$/.test(text)) {
@@ -203,15 +258,17 @@ export async function main(args, { project = process.cwd(), input = process.stdi
             }
             save(approve(state, token, command === '/approve-skip'));
             showStatus();
-            await startArchitect();
+            await advanceDesign();
           } else if (text.startsWith('/')) {
             throw new Error('Неизвестная команда или неверный код согласования. Введите /status.');
           } else if (state.phase === 'ready') {
             throw new Error('Комплект готов. Для изменения требований введите /requirements.');
           } else {
             await turn(text);
+            await advanceDesign();
           }
         });
+        event('idle');
       }
     } finally {
       signal?.removeEventListener('abort', abort);
@@ -225,14 +282,23 @@ export async function main(args, { project = process.cwd(), input = process.stdi
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const controller = new AbortController();
   const interrupt = () => controller.abort();
+  const args = process.argv.slice(2);
+  const json = args.at(-1) === '--json';
+  if (json) args.pop();
+  const onEvent = json ? data => process.stdout.write(JSON.stringify(data) + '\n') : undefined;
   process.once('SIGINT', interrupt);
+  process.once('SIGTERM', interrupt);
   try {
-    await main(process.argv.slice(2), { signal: controller.signal });
+    await main(args, {
+      signal: controller.signal, onEvent,
+      requestShutdown: json ? interrupt : undefined,
+      ...(json && { output: { write: text => onEvent({ type: 'log', text: text.trimEnd() }) } }),
+    });
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
   } finally {
     process.removeListener('SIGINT', interrupt);
+    process.removeListener('SIGTERM', interrupt);
   }
 }
-import { randomUUID } from 'node:crypto';

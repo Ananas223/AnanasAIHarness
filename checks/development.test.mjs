@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { developmentPlan } from '../core/workflow/development-plan.mjs';
-import { acceptReply, approve, initialState, reviewOptions } from '../core/workflow/state.mjs';
+import { acceptReply, approve, beginPlanning, initialState, reviewOptions } from '../core/workflow/state.mjs';
 import { workflowStore } from '../core/workflow/storage.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -53,14 +53,18 @@ function fixture(t, { platform = 'codex', blocker = false, missingAdr = false, b
     '- Requirements: FR-001', '- Depends on: TASK-001',
     '- Create src/b.txt containing exactly the six ASCII characters `second` (no trailing line break). Edit only this file.',
     '- Check command: ' + planCommand(['second']), '',
-    '## Readiness', '- Blocking issues: ' + (blocker ? 'FR-001 is unresolved' : 'none'),
+    '## Readiness', '- Blocking issues: none',
     '- Integration check command: ' + planCommand([badIntegration ? 'fail' : 'integration']),
   ].join('\n');
-  const drafts = acceptReply(design, 'Architect', { message: 'Plan', review: true, documents: [
-    { name: 'architecture.md', body: architecture }, { name: 'implementation-plan.md', body: plan },
+  const architectureDraft = acceptReply(design, 'Architect', { message: 'Design', review: true, documents: [
+    { name: 'architecture.md', body: architecture },
     ...missingAdr ? [] : [{ name: 'ADR-001.md', body: '## Decision\n\nUse text files.' }],
   ] });
+  const drafts = acceptReply(beginPlanning(architectureDraft), 'Planner', { message: 'Plan', review: true,
+    documents: [{ name: 'implementation-plan.md', body: plan }] });
   const state = approve(drafts, reviewOptions(drafts)[0].token);
+  if (blocker) state.documents['implementation-plan.md'].body =
+    plan.replace('Blocking issues: none', 'Blocking issues: FR-001 is unresolved');
   const store = workflowStore(project, initiative);
   try { store.commit(state); } finally { store.close(); }
   const data = join(project, '.agentharness/local/development');

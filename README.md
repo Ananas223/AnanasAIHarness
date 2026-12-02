@@ -1,6 +1,6 @@
 # AnanasAIHarness
 
-AnanasAIHarness помогает согласовывать требования, проектировать архитектуру, реализовывать и независимо проверять изменения. Конвейер Standard использует Requirements, Architect, Developer, Tester и Evaluator через Codex и OpenCode V2. Согласованные документы хранятся в репозитории проекта.
+AnanasAIHarness помогает согласовывать требования, проектировать архитектуру, реализовывать и независимо проверять изменения. Конвейер Standard использует Requirements, Architect, Planner, Developer, Tester и Evaluator через Codex и OpenCode V2. Согласованные документы хранятся в репозитории проекта.
 
 ## Установка
 
@@ -18,8 +18,8 @@ node install.mjs "../my-project" both --apply
 | Из копии AnanasAIHarness | В проект |
 | --- | --- |
 | Содержимое `core/` | `.agentharness/` |
-| Две папки из `adapters/codex/` | `.agents/skills/` |
-| Два файла из `adapters/opencode/` | `.opencode/agents/` |
+| Папки ролей из `adapters/codex/` | `.agents/skills/` |
+| Файлы ролей из `adapters/opencode/` | `.opencode/agents/` |
 
 В новом проекте создайте короткий `AGENTS.md`. В существующем это можно добавить в действующий файл вручную.
 
@@ -47,9 +47,10 @@ node .agentharness/run.mjs opencode csv-export
 
 1. Опишите задачу и ответьте на вопросы Requirements в терминале. Команда сама выбирает первую роль.
 2. Проверьте `docs/agentharness/csv-export/requirements.md`. Введите показанную команду `/approve <код>`. AnanasAIHarness зафиксирует редакцию и сразу запустит Architect.
-3. Проверьте `architecture.md`, `implementation-plan.md` и ADR. В Standard выберите предложенную команду `/approve <код> solo` или `/approve <код> orchestrate`. Harness свяжет выбор с редакциями комплекта и автоматически запустит разработку. Для Quick и Full сохраняется синтаксис `/approve <код>` и ручная передача.
+3. Architect готовит `architecture.md` и необходимые ADR. В Standard Harness сохраняет их и автоматически запускает Planner для подготовки `implementation-plan.md`. В Quick с архитектурой и Full запустите Planner командой `/plan`.
+4. Проверьте архитектуру, план и ADR. В Standard выберите предложенную команду `/approve <код> solo` или `/approve <код> orchestrate`. Harness свяжет выбор с редакциями комплекта и запустит разработку. В Quick и Full согласуйте комплект командой `/approve <код>` и передайте его исполнителю вручную.
 
-Та же команда возобновляет инициативу. `/status` показывает этап, попытку и доступные согласования. `/retry` повторяет незавершённый запуск Architect или создаёт новую попытку конвейера Standard после сверки комплекта и состояния переноса. При неполном переносе сначала сверяйте пути и хеши из отчёта. `/requirements` возвращает инициативу на этап требований и помечает зависимые документы устаревшими. `/quit` закрывает терминальный диалог. В Quick корректная локальная задача допускает `/approve-skip <код>`.
+Та же команда возобновляет инициативу. `/status` показывает этап, попытку и доступные согласования. `/retry` повторяет незавершённый запуск Architect или Planner либо создаёт новую попытку конвейера Standard после сверки комплекта и состояния переноса. При неполном переносе сначала сверяйте пути и хеши из отчёта. На этапе Planner команда `/architecture` возвращает инициативу к Architect для пересмотра решения. `/requirements` возвращает инициативу на этап требований и помечает зависимые документы устаревшими. `/quit` закрывает терминальный диалог. В Quick корректная локальная задача допускает `/approve-skip <код>`.
 
 Диалог хранится локально в `.agentharness/local/`, а модель получает текущие документы и последние реплики. Для этой команды используйте новую папку инициативы. Редактируйте её документы через диалог. Если файл изменился снаружи, команда остановится, чтобы не согласовать изменённый текст или затереть его. Для продолжения верните предыдущую редакцию и передайте правку агенту через диалог.
 
@@ -66,6 +67,18 @@ node .agentharness/run.mjs opencode csv-export
 В плане можно добавить строку `- Check command: ["node", "--test", "checks/example.test.mjs"]` в задачу или `- Integration check command: ["node", "--test"]` в отдельный раздел. Программы запускаются с указанными аргументами из временного каталога. Для прежних планов наблюдения агента помечаются в отчёте отдельно от выполненных команд. Укажите `- Blocking issues: none` в разделе готовности, если все вопросы закрыты. Открытые вопросы в этом поле или в одноимённом разделе блокируют запуск.
 
 Отчёт запуска хранится в `.agentharness/local/development/`. Он содержит использованные редакции, выполненные задачи, исполнителей, проверки и причины остановки. При остановке отчёт указывает временный каталог, в котором можно посмотреть подготовленные изменения.
+
+## Локальный веб-интерфейс
+
+В корне проекта с установленным AnanasAIHarness запустите одну команду и откройте `http://127.0.0.1:4317`:
+
+```sh
+node .agentharness/web.mjs codex csv-export --mode Standard
+```
+
+Сервер запускает тот же CLI и передаёт ему сообщения, включая `/approve`, `/retry` и `/requirements`. Граф показывает этапы и активного агента. В правой панели видны документы, временные правки Developer и файлы после переноса. Для больших файлов показывается начало содержимого. Браузер можно закрыть и открыть снова, пока сервер работает. `Ctrl+C` останавливает сервер и его сессию Harness.
+
+Можно указать `opencode` вместо `codex`, явно выбрать модель через `--model` или задать порт через `AGENTHARNESS_WEB_PORT`. Для проверенного запуска Codex на Windows выполняйте команду в WSL из корня проекта. Терминальная команда `node .agentharness/run.mjs ...` доступна отдельно с привычным интерфейсом.
 
 ## Ручной запуск и передача
 
@@ -98,6 +111,7 @@ node ../harness-stable/install.mjs ../harness-design both --apply
 node --test checks/regression.test.mjs
 node --test checks/workflow.test.mjs
 node --test checks/development.test.mjs
+node --test checks/web.test.mjs
 node --test checks/verification-checks.test.mjs checks/review-platform.test.mjs checks/assessment.test.mjs checks/standard-transition.test.mjs checks/standard-pipeline.test.mjs
 node checks/handoff.mjs examples/csv-export
 node checks/handoff.mjs docs/agentharness/v0.1
