@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { digest, renderDocuments, validDocument } from './state.mjs';
+import { inspectHandoff, readDocument, review } from './handoff.mjs';
+import { acquireLocalLock } from './local-lock.mjs';
 
 function stat(path) {
   try {
@@ -44,13 +46,7 @@ export function workflowStore(project, initiative) {
   const local = ensureDirectory(project, ['.agentharness', 'local']);
   const path = join(local, initiative + '.json');
   const lock = join(local, initiative + '.lock');
-  let handle;
-  try {
-    handle = openSync(lock, 'wx');
-  } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    throw new Error('Инициатива уже открыта. Если прошлый процесс завершился аварийно, проверьте его и удалите ' + lock);
-  }
+  const close = acquireLocalLock(lock, 'Инициатива уже открыта. Если прошлый процесс завершился аварийно, проверьте его и удалите ' + lock);
 
   function location(name) {
     if (!validDocument(name)) throw new Error('Недопустимое имя документа: ' + name);
@@ -81,13 +77,22 @@ export function workflowStore(project, initiative) {
     }
   }
 
-  function load() {
+  function load({ platform, mode } = {}) {
     const text = file(path);
     if (text === undefined) {
-      if (readdirSync(dir).some(validDocument)) {
+      const names = readdirSync(dir).filter(validDocument);
+      if (!names.length) return;
+      if (!platform || (mode && mode !== 'Standard')) {
         throw new Error('Для первого запуска выберите новую инициативу. Документы уже существуют: ' + dir);
       }
-      return;
+      const portableDocuments = Object.fromEntries(names.map(name => [name, file(location(name))]));
+      if (inspectHandoff(portableDocuments).mode !== 'Standard') throw new Error('Импорт поддерживается только для Standard.');
+      const documents = Object.fromEntries(names.map(name => {
+        const { revision } = review(readDocument(portableDocuments[name]), name);
+        return [name, { revision: Number(revision), status: 'approved' }];
+      }));
+      return { initiative, platform, mode: 'Standard', phase: 'ready', review: false, startArchitect: false,
+        history: [], documents, portableDocuments };
     }
     const state = JSON.parse(text);
     if (state.initiative !== initiative) throw new Error('Не совпадает инициатива в локальном состоянии.');
@@ -115,8 +120,5 @@ export function workflowStore(project, initiative) {
     save(next);
   }
 
-  return { dir, load, commit, verify, close() {
-    closeSync(handle);
-    unlinkSync(lock);
-  } };
+  return { dir, load, commit, verify, close };
 }

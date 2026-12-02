@@ -77,7 +77,7 @@ function fixture(t, { platform = 'codex', blocker = false, missingAdr = false, b
   return { project, state, report };
 }
 
-async function run(project, platform, mode, invokeDeveloper) {
+async function run(project, platform, mode, invokeDeveloper, beforeEvaluation) {
   const { main } = await import(pathToFileURL(join(project, '.agentharness/run.mjs')));
   const input = new PassThrough();
   const output = new PassThrough();
@@ -85,7 +85,26 @@ async function run(project, platform, mode, invokeDeveloper) {
   let transcript = '';
   output.on('data', line => { transcript += line; });
   input.end('/develop ' + mode + '\n/quit\n');
-  await main([platform, initiative], { project, input, output, invokeDeveloper });
+  const assess = invokeDeveloper ? {
+    async invokeTester({ input: prompt }) {
+      const { identity, commandEvidence } = JSON.parse(prompt);
+      return { result: { identity, observations: [], findings: [],
+        checks: commandEvidence.map(({ checkId, status, commandId }) =>
+          ({ id: checkId, status, evidence: [commandId], explanation: 'Checked command evidence.' })) }, session: 'tester' };
+    },
+    async invokeEvaluator({ input: prompt }) {
+      beforeEvaluation?.();
+      const { identity, criteria, testerReport } = JSON.parse(prompt);
+      const passed = testerReport.checks.every(check => check.status === 'passed');
+      return { result: { identity, observations: [], findings: [],
+        criteria: criteria.map(({ id }) => ({ id, status: passed ? 'met' : 'insufficient', basis: 'testing',
+          evidence: passed ? testerReport.checks.map(check => 'tester:' + check.id) : [], explanation: 'Assessment.' })) },
+      session: 'evaluator' };
+    },
+  } : {};
+  const nativeModel = process.env.AGENTHARNESS_NATIVE_MODEL;
+  const args = [platform, initiative, ...(!invokeDeveloper && nativeModel ? ['--model', nativeModel] : [])];
+  await main(args, { project, input, output, invokeDeveloper, ...assess });
   return transcript;
 }
 
@@ -97,11 +116,10 @@ function result(id) {
 }
 
 function provider(operation, context) {
-  if (operation === 'solo') return { tasks: exercise.map(result), integration: verified };
+  if (operation === 'solo') return { tasks: exercise.map(result) };
   if (operation === 'assign') return { assignments: exercise };
-  if (operation === 'execute') return result(context.task.id);
-  assert.equal(operation, 'review');
-  return { integration: verified };
+  assert.equal(operation, 'execute');
+  return result(context.task.id);
 }
 
 for (const platform of ['codex', 'opencode']) {
@@ -126,15 +144,16 @@ for (const platform of ['codex', 'opencode']) {
         }
         const reply = provider(operation, context);
         if (platform === 'opencode' && mode === 'solo') {
-          delete reply.integration;
           for (const task of reply.tasks) delete task.verification;
         }
         return { result: reply, session: 'session-' + calls.length };
       });
       assert.match(output, /Разработка завершена/, output);
-      assert.deepEqual(calls, mode === 'solo' ? ['solo'] : ['assign', 'execute', 'execute', 'review']);
+      assert.deepEqual(calls, mode === 'solo' ? ['solo'] : ['assign', 'execute', 'execute']);
       const actual = report();
       assert.equal(actual.status, 'completed');
+      assert.equal(actual.stages.tester.status, 'completed');
+      assert.equal(actual.stages.evaluator.status, 'completed');
       assert.deepEqual(actual.paths, ['src/a.txt', 'src/b.txt']);
       assert.deepEqual(actual.tasks.map(task => task.checks.at(-1).status), ['passed', 'passed']);
       assert.equal(new Set(actual.tasks.map(task => task.session)).size, mode === 'solo' ? 1 : 2);
@@ -168,9 +187,8 @@ for (const failure of ['blocked task', 'failed integration', 'concurrent edit', 
         Object.assign(reply, { status: 'blocked', reason: 'FR-001 conflicts with instructions', changes: [] });
       }
       if (failure === 'protected path' && operation === 'execute') reply.changes[0].path = 'src/AGENTS.md';
-      if (failure === 'concurrent edit' && operation === 'review') writeFileSync(join(project, 'src/a.txt'), 'user update');
       return { result: reply, session: 'session-' + calls.length };
-    });
+    }, failure === 'concurrent edit' ? () => writeFileSync(join(project, 'src/a.txt'), 'user update') : undefined);
     const actual = report();
     assert.equal(actual.mode, 'orchestrate');
     assert.equal(actual.status, 'incomplete');

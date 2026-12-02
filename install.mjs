@@ -2,10 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agentName, openCodeProfile } from './core/workflow/role-context.mjs';
+import { agentName, openCodeProfile, reviewRoles, roles } from './core/workflow/role-context.mjs';
 
 const release = dirname(fileURLToPath(import.meta.url));
-const roles = ['requirements', 'architect'];
 
 function stat(path) {
   try {
@@ -39,8 +38,11 @@ export function distribution(root, platform) {
       }
     }
   }
-  if (platform !== 'codex' && stat(join(root, 'core/agents/developer.md'))) {
-    files.push(['core/agents/developer.md', '.opencode/agents/' + agentName('developer') + '.md', 'developer']);
+  if (platform !== 'codex') {
+    for (const role of ['developer', ...reviewRoles]) {
+      const source = 'core/agents/' + role + '.md';
+      if (stat(join(root, source))) files.push([source, '.opencode/agents/' + agentName(role) + '.md', role]);
+    }
   }
   return files;
 }

@@ -153,6 +153,7 @@ test('both complete Markdown handoffs have full mechanical coverage', () => {
 const invalidCases = [
   ['stale status', 'architecture.md', '- Status: approved', '- Status: stale', /not approved/],
   ['pending approval', 'requirements.md', '- Approval: пример — пользователь подтвердил редакцию 1', '- Approval: pending', /not approved/],
+  ['pending approval with mixed case', 'requirements.md', '- Approval: пример — пользователь подтвердил редакцию 1', '- Approval: Pending', /not approved/],
   ['changed requirement revision', 'requirements.md', '- Revision: 1', '- Revision: 2', /revisions do not match/],
   ['duplicate requirement', 'requirements.md', '### FR-002', '### FR-001', /duplicate FR-001/],
   ['duplicate task', 'implementation-plan.md', '### TASK-002', '### TASK-001', /duplicate TASK-001/],
