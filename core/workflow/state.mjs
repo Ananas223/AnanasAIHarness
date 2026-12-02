@@ -69,6 +69,7 @@ export function acceptReply(state, prompt, reply) {
 }
 
 export function renderDocuments(state) {
+  if (state.portableDocuments) return state.portableDocuments;
   const { documents, mode, initiative } = state;
   return Object.fromEntries(Object.entries(documents).map(([name, document]) => {
     const fields = [
@@ -142,11 +143,13 @@ export function approve(state, token, skip = false) {
 
 export function revisitRequirements(state) {
   if (state.phase === 'requirements') throw new Error('Этап Requirements уже активен.');
+  if (state.portableDocuments) throw new Error('Для пересмотра импортированного комплекта создайте новую инициативу.');
   const next = structuredClone(state);
   next.phase = 'requirements';
   next.review = false;
   next.skipArchitecture = false;
   next.startArchitect = false;
+  delete next.attempt;
   for (const [name, doc] of Object.entries(next.documents)) {
     if (name === requirements) {
       doc.revision++;

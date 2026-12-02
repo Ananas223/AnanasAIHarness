@@ -2,13 +2,15 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const roles = ['requirements', 'architect'];
+export const reviewRoles = ['tester', 'evaluator'];
 export const agentName = role => 'agentharness-flow-' + role;
 
 export function roleContext(core, role) {
-  if (role === 'developer') return readFileSync(join(core, 'agents', 'developer.md'), 'utf8').trim();
-  if (!roles.includes(role)) throw new Error('Unknown role: ' + role);
+  if (!roles.includes(role) && !reviewRoles.includes(role) && role !== 'developer') throw new Error('Unknown role: ' + role);
+  const instructions = readFileSync(join(core, 'agents', role + '.md'), 'utf8').trim();
+  if (!roles.includes(role)) return instructions;
   return [
-    readFileSync(join(core, 'agents', role + '.md'), 'utf8').trim(),
+    instructions,
     readFileSync(join(core, 'contracts', 'handoff.md'), 'utf8').trim(),
     readFileSync(join(core, 'workflow', 'protocol.md'), 'utf8').trim(),
     'Правила формата работы через команду AnanasAIHarness уточняют общие инструкции этой роли.',

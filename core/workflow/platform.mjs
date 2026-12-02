@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmdirSync, unlinkSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { agentName, roleContext } from './role-context.mjs';
+import { agentName, reviewRoles, roleContext } from './role-context.mjs';
 import { parseReply } from './state.mjs';
 
 function collect(command, args, options) {
@@ -55,17 +55,20 @@ export function verifyProfile(text, name, instructions) {
   } catch {
     throw new Error('OpenCode не вернул список профилей в JSON.');
   }
-  const profiles = Array.isArray(payload) ? payload : (payload?.data ?? []);
-  const profile = profiles.find(agent => agent.id === name);
-  if (profile?.mode !== 'primary' || profile.system?.trim() !== instructions.trim()) {
+  const profiles = Array.isArray(payload) ? payload : payload?.data;
+  const matches = Array.isArray(profiles) ? profiles.filter(agent => agent?.id === name) : [];
+  const [profile] = matches;
+  if (matches.length !== 1 || profile.mode !== 'primary' || typeof profile.system !== 'string' ||
+      profile.system.trim() !== instructions.trim()) {
     throw new Error('OpenCode не загрузил ожидаемый профиль ' + name + '. Проверьте установку.');
   }
-  if (name === agentName('developer')) {
+  if (['developer', ...reviewRoles].some(role => name === agentName(role))) {
     const rules = Array.isArray(profile.permissions) ? profile.permissions : [];
-    const barrier = rules.findLastIndex(rule => rule.action === '*' && rule.resource === '*' && rule.effect === 'deny');
+    const barrier = rules.findLastIndex(rule => rule?.action === '*' && rule.resource === '*' && rule.effect === 'deny');
     const readActions = ['read', 'glob', 'grep'];
-    if (barrier < 0 || rules.slice(barrier + 1).some(rule => rule.effect !== 'deny' && !readActions.includes(rule.action))) {
-      throw new Error('OpenCode загрузил профиль разработки с неожиданными разрешениями. Проверьте конфигурацию.');
+    if (barrier < 0 || rules.slice(barrier + 1).some(rule => !rule ||
+      (rule.effect !== 'deny' && (rule.effect !== 'allow' || !readActions.includes(rule.action))))) {
+      throw new Error('OpenCode загрузил профиль ' + name + ' с неожиданными разрешениями.');
     }
   }
 }
@@ -106,6 +109,7 @@ export function openCodeReply(text, parse = parseReply) {
 }
 
 async function requestReply({ platform, project, core, role, model, input, signal }, parse) {
+  signal?.throwIfAborted();
   const instructions = roleContext(core, role);
   const options = { project, input, signal };
   if (platform === 'opencode') {
@@ -138,13 +142,21 @@ export async function runRole(options) {
   return (await requestReply(options, parseReply)).result;
 }
 
-export function runDevelopmentRole(options) {
+function runJsonRole(role, options) {
   const timeout = AbortSignal.timeout(15 * 60 * 1000);
   return requestReply({
-    ...options, role: 'developer', signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+    ...options, role, signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
   }, raw => {
-    try { return JSON.parse(raw.trim()); } catch {
-      throw new Error('Агент разработки не вернул корректный JSON.');
+    try {
+      const value = JSON.parse(raw.trim().replace(/^\x60\x60\x60(?:json)?\s*([\s\S]+?)\s*\x60\x60\x60$/i, '$1'));
+      if (!value || Array.isArray(value) || typeof value !== 'object') throw new Error('Expected object');
+      return value;
+    } catch {
+      throw new Error(role + ': агент не вернул корректный JSON-объект.');
     }
   });
 }
+
+export const runDevelopmentRole = options => runJsonRole('developer', options);
+export const runTesterRole = options => runJsonRole('tester', options);
+export const runEvaluatorRole = options => runJsonRole('evaluator', options);

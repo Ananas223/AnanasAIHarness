@@ -38,7 +38,7 @@ export function review(lines, name) {
   const get = key => field(fields, key, name);
   const revision = get('Revision');
   if (!/^[1-9]\d*$/.test(revision)) throw new Error(name + ': invalid Revision');
-  if (get('Status') !== 'approved' || get('Approval') === 'pending') {
+  if (get('Status') !== 'approved' || get('Approval').toLowerCase() === 'pending') {
     throw new Error(name + ': not approved for handoff');
   }
   return { get, revision };

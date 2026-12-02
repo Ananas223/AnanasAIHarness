@@ -1,9 +1,12 @@
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { developmentPlan, projectPath } from './development-plan.mjs';
-import { developmentWorkspace } from './development-workspace.mjs';
+import { bundleIdentity, developmentPlan, projectPath } from './development-plan.mjs';
+import { developmentWorkspace, fileState, sameFile } from './development-workspace.mjs';
+import { verificationChecks } from './verification-checks.mjs';
+import { validateEvaluator, validateTester } from './assessment.mjs';
+import { runEvaluatorRole, runTesterRole } from './platform.mjs';
+import { acquireLocalLock } from './local-lock.mjs';
 
 const reportDirectory = '.agentharness/local/development';
 
@@ -13,32 +16,20 @@ function saveReport(path, report) {
   renameSync(temporary, path);
 }
 
-function approvedCheck(argv, cwd, signal) {
-  const [command, ...args] = argv;
-  return new Promise(resolve => {
-    execFile(command, args, { cwd, signal, timeout: 120000, windowsHide: true }, error => {
-      resolve({ source: 'plan', command: argv, status: error ? 'failed' : 'passed',
-        exitCode: error ? error.code ?? null : 0, ...(error?.signal && { signal: error.signal }) });
-    });
-  });
+export function developmentReport(project, id) {
+  const path = projectPath(project, reportDirectory + '/' + id + '.json');
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return undefined;
+  return JSON.parse(readFileSync(path, 'utf8'));
 }
 
-async function verify(commands, evidence, workspace, signal) {
-  const hasEvidence = ['passed', 'failed', 'pending'].includes(evidence?.status) &&
-    typeof evidence.evidence === 'string' && evidence.evidence.trim();
-  if (!hasEvidence && commands.length === 0) {
-    throw new Error('Агент не указал статус и наблюдения для проверки.');
-  }
-  const results = hasEvidence ? [{ source: 'agent', status: evidence.status, evidence: evidence.evidence }] : [];
-  for (const command of commands) {
-    signal?.throwIfAborted();
-    results.push(await approvedCheck(command, workspace, signal));
-    if (results.at(-1).status === 'failed') break;
-  }
-  return {
-    results, passed: results.every(check => check.status === 'passed' ||
-      (check.source === 'agent' && check.status === 'pending' && commands.length > 0)),
-  };
+export function retryDisposition(project, report) {
+  if (!report || !report.publishIntent) return 'retryable';
+  const states = report.publishIntent.map(({ path, before, after }) => {
+    const current = fileState(project, path);
+    return sameFile(current, before) ? 'before' : sameFile(current, after) ? 'after' : 'unknown';
+  });
+  if (states.every(state => state === 'after')) return 'completed';
+  return states.every(state => state === 'before') ? 'retryable' : 'conflict';
 }
 
 function orderedAssignments(ids, tasks) {
@@ -74,23 +65,26 @@ function taskChanges(task, response) {
   return response.changes;
 }
 
-export async function develop({ project, core, platform, initiative, mode, state, model, invoke, signal, output }) {
-  const id = randomUUID();
+export async function develop({ project, core, platform, initiative, mode, state, model, invoke,
+  invokeTester = runTesterRole, invokeEvaluator = runEvaluatorRole, signal, output, id = randomUUID(), bundle }) {
   const path = projectPath(project, reportDirectory + '/' + id + '.json');
   mkdirSync(dirname(path), { recursive: true });
   const lock = join(dirname(path), 'apply.lock');
-  let handle;
-  try { handle = openSync(lock, 'wx', 0o600); } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    throw new Error('Разработка уже запущена для этого рабочего дерева. Если процесс завершился аварийно, проверьте ' + lock);
-  }
+  const release = acquireLocalLock(lock,
+    'Разработка уже запущена для этого рабочего дерева. Если процесс завершился аварийно, проверьте ' + lock);
   let workspace;
-  const report = { id, initiative, platform, mode, status: 'running', tasks: [] };
+  let registry;
+  const stages = { developer: { status: 'waiting' }, tester: { status: 'waiting' }, evaluator: { status: 'waiting' } };
+  const report = { id, initiative, platform, mode, status: 'running', tasks: [], stages };
   const save = () => saveReport(path, report);
   let active;
+  let stage = 'developer';
   try {
     const plan = developmentPlan(project, initiative, state);
+    if (bundle && bundleIdentity(plan) !== bundle) throw new Error('Согласованный комплект изменился до запуска.');
     workspace = developmentWorkspace(project, plan, platform);
+    registry = verificationChecks(workspace.directory, { signal, onRecord: save });
+    report.commandRecords = registry.records;
     report.workspace = workspace.directory;
     report.directory = plan.directory;
     report.artifacts = plan.artifacts.map(({ path, revision, hash }) => ({ path, revision, hash }));
@@ -99,15 +93,16 @@ export async function develop({ project, core, platform, initiative, mode, state
       dependencies: task.dependencies, status: 'waiting' }));
     const records = new Map(report.tasks.map(task => [task.id, task]));
     const sessions = new Set();
+    stages.developer.status = 'running';
     save();
     output('Разработка: ' + plan.directory + ' / ' + platform + ' / ' + mode + '.');
     output('Отчёт: ' + path);
-    async function ask(operation, details) {
+    async function ask(operation, details, client = invoke) {
       signal?.throwIfAborted();
       workspace.verifyInputs();
-      const { result, session } = await invoke({ platform, project: workspace.directory, core, model, signal,
+      const { result, session } = await client({ platform, project: workspace.directory, core, model, signal,
         input: JSON.stringify({ operation, run: id, initiative, mode, artifacts: plan.artifacts,
-          instructions: workspace.instructions, integrationChecks: plan.checks, ...details }) });
+          instructions: workspace.instructions, ...details }) });
       signal?.throwIfAborted();
       workspace.verifyInputs();
       return { result, session };
@@ -120,9 +115,20 @@ export async function develop({ project, core, platform, initiative, mode, state
       if (!Array.isArray(solo.result?.tasks)) throw new Error('Агент не вернул результаты самостоятельного выполнения.');
       if (solo.result.tasks.length !== order.length) throw new Error('Агент должен вернуть результат каждой задачи.');
     } else {
-      const assignment = await ask('assign', { tasks: plan.tasks });
+      const request = { tasks: plan.tasks, assignmentIds: plan.tasks.map(task => task.id) };
+      let assignment = await ask('assign', request);
+      try {
+        order = orderedAssignments(assignment.result?.assignments, plan.tasks);
+      } catch (error) {
+        report.assignmentError = error.message;
+        if (assignment.session) sessions.add(assignment.session);
+        save();
+        assignment = await ask('assign', { ...request, correction: error.message +
+          ' Верни только JSON с массивом строк assignments. Включи все ID из assignmentIds.' });
+        order = orderedAssignments(assignment.result?.assignments, plan.tasks);
+      }
       report.coordinator = assignment.session;
-      order = orderedAssignments(assignment.result?.assignments, plan.tasks);
+      if (assignment.session) sessions.add(assignment.session);
     }
 
     for (const [index, task] of order.entries()) {
@@ -143,22 +149,67 @@ export async function develop({ project, core, platform, initiative, mode, state
         response = execution.result;
       } else active.session = solo.session;
       active.paths = workspace.apply(taskChanges(task, response));
-      const verification = await verify(task.checks, response.verification, workspace.directory, signal);
-      active.checks = verification.results;
-      if (!verification.passed) throw new Error(task.id + ': проверка задачи не прошла или осталась невыполненной.');
+      if (active.session) sessions.add(active.session);
+      if (typeof response.verification?.evidence === 'string') {
+        active.observation = { status: response.verification.status, evidence: response.verification.evidence };
+      }
+      active.checks = await registry.run(workspace.snapshot(), task.verification, task.id);
+      if (active.checks.some(check => check.status !== 'passed') || active.observation?.status === 'failed') {
+        throw new Error(task.id + ': проверка задачи не прошла или осталась невыполненной.');
+      }
       active.status = 'completed';
       active = undefined;
       save();
     }
 
-    const review = mode === 'solo' ? solo.result : (await ask('review', { results: report.tasks })).result;
-    const verification = await verify(plan.checks, review?.integration, workspace.directory, signal);
-    report.integration = verification.results;
-    if (!verification.passed) throw new Error('Общая проверка не прошла или осталась невыполненной.');
+    stages.developer.status = 'completed';
+    const manifest = workspace.snapshot();
+    report.manifest = manifest;
+    const identity = { runId: id, snapshotId: manifest.snapshotId, documents: manifest.documents };
+    const checks = [...plan.tasks.flatMap(task => task.verification), ...plan.integration];
+    stage = 'tester';
+    stages.tester.status = 'running';
+    save();
+    output('Выполняется Tester…');
+    const commandEvidence = await registry.run(manifest, checks, 'final');
+    report.commandEvidence = commandEvidence;
+    const context = { identity, manifest, directory: workspace.directory, checks, criteria: plan.criteria, commandEvidence };
+    const details = { identity, manifest, checks, criteria: plan.criteria, commandEvidence,
+      commandRecords: registry.records.filter(record => record.snapshotId === manifest.snapshotId),
+      developerObservations: report.tasks.filter(task => task.observation).map(({ id, observation }) => ({ id, observation })) };
+    async function assess(role, client, input) {
+      const { result, session } = await ask(role, input, client);
+      if (session && sessions.has(session)) throw new Error(role + ': адаптер повторно использовал сессию.');
+      if (session) sessions.add(session);
+      stages[role].session = session ?? null;
+      workspace.snapshot();
+      return result;
+    }
+    report.testerReport = validateTester(await assess('tester', invokeTester, details), context);
+    stages.tester.status = 'completed';
+    stage = 'evaluator';
+    stages.evaluator.status = 'running';
+    save();
+    output('Выполняется Evaluator…');
+    report.evaluatorReport = validateEvaluator(
+      await assess('evaluator', invokeEvaluator, { ...details, testerReport: report.testerReport }),
+      { ...context, testerReport: report.testerReport });
+    stages.evaluator.status = 'completed';
+    stage = undefined;
+    report.integration = report.testerReport.checks.filter(item => plan.integration.some(check => check.id === item.id));
+    const missingCheck = report.testerReport.checks.find(item => item.status !== 'passed');
+    const missingCriterion = plan.criteria.find(criterion => criterion.mandatory &&
+      !['met', 'notApplicable'].includes(report.evaluatorReport.criteria.find(item => item.id === criterion.id).status));
+    if (missingCheck || missingCriterion) {
+      throw new Error('Перенос заблокирован: ' + [missingCheck?.id, missingCriterion?.id].filter(Boolean).join(', '));
+    }
     signal?.throwIfAborted();
     report.status = 'publishing';
     save();
-    report.paths = workspace.publish();
+    report.paths = workspace.publish(manifest, intent => {
+      report.publishIntent = intent;
+      save();
+    });
     report.status = 'completed';
     try {
       workspace.close();
@@ -171,6 +222,10 @@ export async function develop({ project, core, platform, initiative, mode, state
   } catch (error) {
     report.status = 'incomplete';
     report.reason = error.message;
+    if (stage) Object.assign(stages[stage], { status: 'blocked', reason: error.message });
+    for (const entry of Object.values(stages)) if (entry.status === 'waiting') {
+      Object.assign(entry, { status: 'skipped', reason: 'Не завершён предыдущий этап.' });
+    }
     if (active) Object.assign(active, { status: 'blocked', reason: error.message });
     for (const task of report.tasks) {
       if (task.status === 'waiting') {
@@ -183,7 +238,6 @@ export async function develop({ project, core, platform, initiative, mode, state
     output('Разработка остановлена. Отчёт: ' + path);
     throw error;
   } finally {
-    closeSync(handle);
-    unlinkSync(lock);
+    try { registry?.close(); } finally { release(); }
   }
 }
