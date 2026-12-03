@@ -12,14 +12,31 @@ function collect(command, args, options) {
       signal: options.signal,
     });
     let text = '';
+    let start = 0;
+    let failure;
+    function report(line) {
+      if (!options.onLine || failure) return;
+      try { options.onLine(line); }
+      catch (error) { failure = error; child.kill(); }
+    }
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', chunk => { text += chunk; });
-    child.on('error', reject);
+    child.stdout.on('data', chunk => {
+      text += chunk;
+      if (!options.onLine) return;
+      let end;
+      while ((end = text.indexOf('\n', start)) >= 0) {
+        report(text.slice(start, end));
+        start = end + 1;
+      }
+    });
+    child.on('error', error => { failure ??= error; });
     child.stdin.on('error', error => {
-      if (error.code !== 'EPIPE') reject(error);
+      if (error.code !== 'EPIPE') { failure ??= error; child.kill(); }
     });
     child.on('close', (code, signal) => {
-      if (code === 0) resolve(text);
+      if (start < text.length) report(text.slice(start));
+      if (failure) reject(failure);
+      else if (code === 0) resolve(text);
       else {
         const error = new Error(command + ' завершился: ' + (signal ?? code));
         error.stdout = text;
@@ -108,17 +125,25 @@ export function openCodeReply(text, parse = parseReply) {
   }
 }
 
-async function requestReply({ platform, project, core, role, model, input, signal }, parse) {
+async function requestReply({ platform, project, core, role, model, input, signal, onSession }, parse) {
   signal?.throwIfAborted();
   const instructions = roleContext(core, role);
-  const options = { project, input, signal };
+  let session;
+  const options = { project, input, signal, onLine(line) {
+    if (session) return;
+    for (const event of openCodeEvents(line)) {
+      const id = platform === 'opencode' ? event?.sessionID : event?.type === 'thread.started' ? event.thread_id : undefined;
+      if (typeof id !== 'string' || !id) continue;
+      session = id;
+      onSession?.(session);
+    }
+  } };
   if (platform === 'opencode') {
     const binary = process.env.AGENTHARNESS_OPENCODE || 'opencode';
     const profiles = await collect(binary, ['debug', 'agents', '--standalone'], { project, signal });
     verifyProfile(profiles, agentName(role), instructions);
     try {
       const events = await collect(binary, openCodeArguments(model, role), options);
-      const session = [...openCodeEvents(events)].find(event => typeof event.sessionID === 'string')?.sessionID;
       return { result: openCodeReply(events, parse), session };
     } catch (error) {
       throw (error.stdout && openCodeError(error.stdout)) || error;
@@ -128,9 +153,8 @@ async function requestReply({ platform, project, core, role, model, input, signa
   const scratch = mkdtempSync(join(tmpdir(), 'agentharness-codex-'));
   const output = join(scratch, 'reply.json');
   try {
-    const events = await collect(process.env.AGENTHARNESS_CODEX || 'codex', codexArguments(model, instructions, output), options);
+    await collect(process.env.AGENTHARNESS_CODEX || 'codex', codexArguments(model, instructions, output), options);
     if (!existsSync(output)) throw new Error('Codex не вернул итоговый ответ.');
-    const session = [...openCodeEvents(events)].find(event => event.type === 'thread.started')?.thread_id;
     return { result: parse(readFileSync(output, 'utf8')), session };
   } finally {
     if (existsSync(output)) unlinkSync(output);

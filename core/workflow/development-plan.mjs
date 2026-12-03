@@ -4,6 +4,7 @@ import { blockingIssue, inspectHandoff, readDocument, review, validateRequiremen
 import { digest } from './state.mjs';
 
 const handoffNames = ['requirements.md', 'architecture.md', 'implementation-plan.md'];
+const integrationScope = /^- Integration check scope\b/;
 
 export function projectPath(root, path) {
   const parts = path.split('/');
@@ -64,6 +65,29 @@ function entries(commands, group, owner, lines) {
   }));
 }
 
+function integrationScopes(lines, integration, tasks, path) {
+  const scopes = new Map();
+  const checkIds = new Set(integration.map(check => check.id));
+  const taskIds = new Set(tasks.map(task => task.id));
+  for (const line of lines.filter(line => integrationScope.test(line))) {
+    const match = /^- Integration check scope:\s*(integration:check:[1-9]\d*)\s*=\s*(.+)$/.exec(line);
+    if (!match || !match[2].trim()) {
+      throw new Error(path + ': ожидается Integration check scope: integration:check:N = TASK-001, TASK-002. Получено: ' + line);
+    }
+    const [, id, value] = match;
+    const at = path + ': ' + id;
+    if (!checkIds.has(id)) throw new Error(at + ': неизвестная интеграционная проверка.');
+    if (scopes.has(id)) throw new Error(at + ': область интеграционной проверки указана повторно.');
+    const scope = value.split(',').map(task => task.trim());
+    for (const task of scope) {
+      if (!taskIds.has(task)) throw new Error(at + ': неизвестный ID задачи в области: ' + JSON.stringify(task));
+    }
+    if (new Set(scope).size !== scope.length) throw new Error(at + ': повтор ID задачи в области: ' + value);
+    scopes.set(id, scope);
+  }
+  return scopes;
+}
+
 export function bundleIdentity(plan) {
   return digest(JSON.stringify(plan.artifacts.map(({ path, hash }) => [path, hash]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
 }
@@ -111,12 +135,21 @@ export function developmentPlan(project, initiative, state, candidate) {
   }
 
   const implementation = readDocument(content['implementation-plan.md']);
-  const readiness = implementation.filter(line => !line.startsWith('### '));
-  const integration = checks(implementation, 'Integration check command', directory + '/implementation-plan.md');
+  const titles = new Map();
+  for (const line of implementation) {
+    const heading = /^### (TASK-\d{3,}) — (.+)$/.exec(line);
+    if (heading) titles.set(heading[1], heading[2].trim());
+  }
+  const readiness = implementation.filter(line => !line.startsWith('### ') &&
+    !integrationScope.test(line) && /integration check|общая проверка/iu.test(line));
+  const planPath = directory + '/implementation-plan.md';
+  const integration = checks(implementation, 'Integration check command', planPath);
+  const integrationEntries = entries(integration, 'integration', 'tester', readiness);
+  const scopes = integrationScopes(implementation, integrationEntries, tasks, planPath);
   const planned = tasks.map(task => {
     const lines = task.content.split('\n');
     const commands = checks(lines, 'Check command', task.id);
-    return { ...task, checks: commands, verification: entries(commands, task.id, 'developer', lines) };
+    return { ...task, title: titles.get(task.id), checks: commands, verification: entries(commands, task.id, 'developer', lines) };
   });
   const criteria = [...validateRequirements(content['requirements.md'])].map(([id, lines]) => ({
     id, text: lines.join('\n').trim(),
@@ -124,6 +157,6 @@ export function developmentPlan(project, initiative, state, candidate) {
   }));
   return {
     directory, artifacts, criteria, tasks: planned, checks: integration,
-    integration: entries(integration, 'integration', 'tester', readiness.filter(line => /integration check|общая проверка/iu.test(line))),
+    integration: integrationEntries.map(check => ({ ...check, scope: scopes.get(check.id) ?? null })),
   };
 }

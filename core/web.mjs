@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { selectionEvents } from './workflow/development-selection.mjs';
 
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -24,7 +25,8 @@ export async function startWeb(args, { project = process.cwd(), port = 4317 } = 
   const stages = {};
   let serial = 0;
   let fileRevision = 0;
-  const state = { phase: 'starting', active: null, busy: true, connected: true, approvals: [], initiative: args[1] };
+  const state = { phase: 'starting', active: null, busy: true, connected: true, approvals: [], initiative: args[1],
+    development: null, selectionResult: null };
   let child;
   let closing;
   let origin;
@@ -57,12 +59,31 @@ export async function startWeb(args, { project = process.cwd(), port = 4317 } = 
         Object.assign(state, { phase: event.phase, approvals: [] });
         if (event.attempt && state.attempt !== event.attempt.id) {
           state.attempt = event.attempt.id;
+          state.development = null;
+          state.selectionResult = null;
           for (const role of developmentRoles) delete stages[role];
           for (const [path, file] of files) if (file.status === 'staged') files.delete(path);
         }
-        if (event.phase === 'requirements' && !event.attempt && state.attempt) {
+        if (event.attempt === null) {
           delete state.attempt;
+          state.development = null;
+          state.selectionResult = null;
         }
+        if (event.development) state.development = event.development;
+        break;
+      case selectionEvents.offer: {
+        const { runId, phase, groupId, token, tasks } = event;
+        state.development = { runId, phase, groupId, token, tasks };
+        break;
+      }
+      case selectionEvents.accepted:
+        state.selectionResult = event;
+        if (state.development?.runId === event.runId && state.development.token === event.token) {
+          state.development = { ...state.development, phase: event.phase, groupId: event.groupId, token: null };
+        }
+        break;
+      case selectionEvents.rejected:
+        state.selectionResult = event;
         break;
       case 'approval':
         state.approvals.push({ command: event.command, mode: event.mode, files: event.files });

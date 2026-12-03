@@ -4,8 +4,10 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { runDevelopmentRole, runRole } from './workflow/platform.mjs';
-import { develop, developmentReport, retryDisposition } from './workflow/development.mjs';
+import { advanceDevelopment, developmentReport, retryDisposition } from './workflow/development.mjs';
 import { bundleIdentity, developmentPlan } from './workflow/development-plan.mjs';
+import { developmentSelection, selectionEvents } from './workflow/development-selection.mjs';
+import { developmentState } from './workflow/development-state.mjs';
 import { workflowStore } from './workflow/storage.mjs';
 import {
   acceptReply, approve, beginPlanning, digest, initialState, makePrompt, modes, renderDocuments, reviewOptions,
@@ -84,39 +86,132 @@ export async function main(args, { project = process.cwd(), input = process.stdi
       return { next, bundle, token, names: option?.names };
     }
 
-    async function startDevelopment(next, executionMode, bundle) {
-      const attempt = { id: randomUUID(), mode: executionMode, bundle };
+    function openDevelopment({ initialize = false } = {}) {
+      const attempt = state.attempt;
+      if (attempt?.workflow !== 'groups') throw new Error('Нет действующего запуска с выбором задач.');
+      try {
+        store.verify(state);
+        const plan = developmentPlan(root, initiative, state);
+        if (bundleIdentity(plan) !== attempt.bundle) throw new Error('Согласованный комплект изменился.');
+        const runStore = developmentState(root, { ...attempt, initiative, platform, plan });
+        if (initialize && !attempt.initialized) {
+          const initial = runStore.initialize();
+          if (initial.phase !== 'selection' || initial.groups.length) {
+            throw new Error('Сохранённая группа не соответствует записи о начале запуска.');
+          }
+          save({ ...state, attempt: { ...attempt, initialized: true } });
+        }
+        const saved = runStore.load();
+        if (state.attempt.initialized && !saved) {
+          throw new Error('Утрачено состояние .agentharness/local/development/' + attempt.id + '/state.json.');
+        }
+        return { store: runStore, plan, saved, selection: developmentSelection(runStore, plan) };
+      } catch (error) {
+        throw new Error('Запуск ' + attempt.id + ': ' + error.message, { cause: error });
+      }
+    }
+
+    function showDevelopment(run, saved) {
+      if (!saved) {
+        echo('Запуск ' + state.attempt.id + ' ожидает подготовки. Используйте /retry.');
+        return;
+      }
+      const offer = saved.phase === 'selection' ? run.selection.offer() : null;
+      const development = run.selection.view(offer ? { ...saved, token: offer.token } : saved);
+      const taskIds = saved.groups.find(group => group.id === saved.groupId)?.taskIds ?? [];
+      const { phase, snapshotId, failure } = saved;
+      event('phase', { phase, attempt: state.attempt, development, runId: saved.id,
+        groupId: saved.groupId, snapshotId, taskIds, failure });
+      echo('Запуск ' + saved.id + '. Этап: ' + phase +
+        (saved.groupId ? '. Группа ' + saved.groupId + ' (' + taskIds.join(', ') + ')' : '') + '.');
+      if (failure) {
+        const affected = failure.taskIds?.length ? ' (' + failure.taskIds.join(', ') + ')' : '';
+        echo('Остановка на этапе ' + phase + affected + ': ' + failure.reason);
+      }
+      if (offer) {
+        onEvent?.(offer);
+        for (const { id, title, status, dependencies } of offer.tasks) {
+          echo(id + ' — ' + title + ' [' + status + ']' +
+            (dependencies.length ? ', предшественники: ' + dependencies.join(', ') : ''));
+        }
+        echo('Подтвердите задачи командой /select ' + offer.token + ' <ID> [<ID> ...].');
+      } else if (phase === 'completed') {
+        echo('Попытка ' + saved.id + ' завершена.');
+      }
+    }
+
+    function startDevelopment(next, executionMode, bundle) {
+      const attempt = { id: randomUUID(), mode: executionMode, bundle, workflow: 'groups', initialized: false };
       save({ ...next, attempt });
-      event('phase', { phase: 'ready', attempt });
-      await develop({ project: root, core, platform, initiative, mode: executionMode, state, model,
-        invoke: invokeDeveloper, invokeTester, invokeEvaluator, signal, output: echo, onEvent, ...attempt });
+      showStatus({ initialize: true });
+    }
+
+    function continueDevelopment(run) {
+      return advanceDevelopment({ project: root, core, ...run, model, invoke: invokeDeveloper, invokeTester,
+        invokeEvaluator, signal, onEvent, onState: saved => showDevelopment(run, saved) });
+    }
+
+    function showLegacyAttempt() {
+      const { id } = state.attempt;
+      const previous = developmentReport(root, id);
+      echo('Прежняя попытка ' + id + ': ' + (previous?.status ?? 'awaiting-start') + '.');
+      if (previous) {
+        const path = '.agentharness/local/development/' + id + '.json';
+        event('file', { path, content: JSON.stringify(previous, null, 2) + '\n', status: 'report' });
+        echo('Отчёт: ' + path + (previous.reason ? '. ' + previous.reason : ''));
+      }
+      return previous;
     }
 
     async function retry() {
       if (!state.attempt) return advanceDesign();
-      const { id, mode: executionMode, bundle } = state.attempt;
+      if (state.attempt.workflow === 'groups') {
+        const run = openDevelopment({ initialize: true });
+        return continueDevelopment(run);
+      }
       store.verify(state);
-      const previous = developmentReport(root, id);
+      const previous = showLegacyAttempt();
       const disposition = retryDisposition(root, previous);
+      const { id } = state.attempt;
       if (previous?.status === 'completed' || disposition === 'completed') {
         echo('Попытка ' + id + ' завершена.');
         return;
       }
       if (disposition === 'conflict') throw new Error('Незавершённый перенос. Сверьте пути и хеши в отчёте ' + id + '.');
-      if (bundleIdentity(developmentPlan(root, initiative, state)) !== bundle) {
-        throw new Error('Согласованный комплект изменился. Повторите согласование.');
-      }
-      await startDevelopment(state, executionMode, bundle);
+      throw new Error('У прежней попытки ' + id + ' отсутствует состояние для восстановления группы.');
     }
 
-    function showStatus() {
+    async function selectTasks(text) {
+      let run;
+      let selected;
+      try {
+        run = openDevelopment();
+        if (!state.attempt.initialized) throw new Error('Подготовьте запуск командой /retry.');
+        selected = run.selection.select(text);
+      } catch (error) {
+        const [, token = null, ...taskIds] = text.split(/\s+/);
+        selected = { event: { type: selectionEvents.rejected, runId: state.attempt?.id ?? null,
+          token, taskIds, reason: error.message } };
+      }
+      onEvent?.(selected.event);
+      if (!selected.state) {
+        echo('Выбор отклонён: ' + selected.event.reason);
+        return;
+      }
+      echo('Приняты задачи: ' + selected.event.taskIds.join(', ') + '.');
+      await continueDevelopment(run);
+    }
+
+    function showStatus({ initialize = false } = {}) {
       event('phase', { phase: state.phase, attempt: state.attempt ?? null,
         skippedDesign: Boolean(state.documents['requirements.md']?.skipped) });
       echo('Этап: ' + state.phase + '. Документы: ' + store.dir);
       if (state.mode === 'Standard' && (state.phase === 'ready' || (state.phase === 'planner' && state.review))) {
         if (state.attempt) {
-          const previous = developmentReport(root, state.attempt.id);
-          echo('Попытка ' + state.attempt.id + ': ' + (previous?.status ?? 'awaiting-start') + '. /retry проверяет возможность повтора.');
+          if (state.attempt.workflow === 'groups') {
+            const run = openDevelopment({ initialize });
+            showDevelopment(run, run.saved);
+          } else showLegacyAttempt();
           return;
         }
         try {
@@ -205,8 +300,8 @@ export async function main(args, { project = process.cwd(), input = process.stdi
       echo('AnanasAIHarness / ' + initiative + ' / ' + state.mode);
       event('init', { initiative, platform, mode: state.mode, phase: state.phase });
       emitDocuments();
-      echo('Опишите задачу или ответьте роли. Команды: /status, /requirements, /architecture, /plan, /retry, /quit.');
-      showStatus();
+      echo('Опишите задачу или ответьте роли. Команды: /status, /requirements, /architecture, /plan, /select, /retry, /quit.');
+      await report(() => showStatus());
       await report(() => advanceDesign({ reopening: true }));
       event('idle');
       for await (const raw of lines) {
@@ -238,19 +333,21 @@ export async function main(args, { project = process.cwd(), input = process.stdi
             await advanceDesign();
           } else if (text === '/retry') {
             await retry();
+          } else if (/^\/select(?:\s|$)/.test(text)) {
+            await selectTasks(text);
           } else if (/^\/approve\s+[0-9a-f]{16}\s+(solo|orchestrate)$/.test(text)) {
             const [, token, executionMode] = text.split(/\s+/);
             store.verify(state);
             const decision = standardDecision(executionMode);
             if (decision.token !== token) throw new Error('Код не совпадает с текущим комплектом или вариантом.');
-            await startDevelopment(decision.next, executionMode, decision.bundle);
+            startDevelopment(decision.next, executionMode, decision.bundle);
           } else if (/^\/develop\s+(?:solo|orchestrate)$/.test(text)) {
             store.verify(state);
             if (state.phase !== 'ready' || state.portableDocuments || state.attempt) {
               throw new Error('Используйте код согласования Standard или /retry.');
             }
             const executionMode = text.split(/\s+/)[1];
-            await startDevelopment(state, executionMode, standardDecision(executionMode).bundle);
+            startDevelopment(state, executionMode, standardDecision(executionMode).bundle);
           } else if (/^\/approve(?:-skip)?\s+[0-9a-f]{16}$/.test(text)) {
             const [command, token] = text.split(/\s+/);
             if (state.mode === 'Standard' && state.phase !== 'requirements') {
