@@ -30,7 +30,7 @@ export function executeCheck(argv, cwd, signal, timeout = 120000) {
   });
 }
 
-export function verificationChecks(source, { signal, onRecord = () => {} } = {}) {
+export function verificationChecks(source, { signal, onRecord = () => {}, identity, history = [], replayReason } = {}) {
   let copy;
   let snapshotId;
   let sequence = [];
@@ -57,7 +57,8 @@ export function verificationChecks(source, { signal, onRecord = () => {} } = {})
       signal?.throwIfAborted();
       let record = sequence[index];
       if (!record) {
-        const previous = records.findLast(item => JSON.stringify(item.argv) === keyOf(entry));
+        const sameCommand = item => JSON.stringify(item.argv) === keyOf(entry) && (!identity || item.checkId === entry.id);
+        const previous = records.findLast(sameCommand) ?? history.findLast(sameCommand);
         const context = digest(JSON.stringify(sequence.map(item => item.id)));
         const damaged = sequence.find(item => item.inputError);
         const fact = damaged ? {
@@ -65,10 +66,11 @@ export function verificationChecks(source, { signal, onRecord = () => {} } = {})
           reason: 'Проверочная копия повреждена командой ' + damaged.id,
         } : await executeCheck(entry.argv, copy.directory, signal);
         record = {
-          id: 'command:' + (records.length + 1), stage, checkId: entry.id, owner: entry.owner,
+          id: 'command:' + (history.length + records.length + 1), stage, checkId: entry.id, owner: entry.owner,
           snapshotId, context, ...fact,
-          ...(previous && { repetition: { previous: previous.id, reason: previous.snapshotId === snapshotId ?
-            'Изменился порядок или вход проверки' : 'Изменился снимок' } }),
+          ...(identity && { identity }),
+          ...(previous && { repetition: { previous: previous.id, reason: replayReason ?? (previous.snapshotId === snapshotId ?
+            'Изменился порядок или вход проверки' : 'Изменился снимок') } }),
         };
         if (!damaged) {
           try { copy.verify(); } catch (error) {

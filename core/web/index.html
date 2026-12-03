@@ -20,6 +20,12 @@
       </div>
       <ol id="flow" aria-label="Этапы конвейера"></ol>
     </section>
+    <form id="task-selection" class="task-selection" aria-labelledby="tasks-title" hidden>
+      <h2 id="tasks-title">Задачи плана</h2>
+      <ul id="task-list"></ul>
+      <button id="confirm-tasks" class="quiet" type="submit" disabled hidden>Подтвердить выбор</button>
+      <p id="selection-feedback" role="status"></p>
+    </form>
     <div class="layout">
       <section class="panel terminal" aria-labelledby="dialogue-title">
         <header class="panel-header">

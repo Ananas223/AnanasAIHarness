@@ -1,13 +1,15 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
-  chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync,
-  realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync,
+  chmodSync, closeSync, copyFileSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  readFileSync, readdirSync, renameSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { digest } from './state.mjs';
-import { projectPath } from './development-plan.mjs';
+import { bundleIdentity, projectPath } from './development-plan.mjs';
+import { acquireLocalLock } from './local-lock.mjs';
 
 const local = '.agentharness/local/';
 const sortPaths = paths => [...paths].sort();
@@ -39,14 +41,25 @@ function trackedPaths(project) {
   }
 }
 
-function instructionsPath(path) {
+export function instructionsPath(path) {
   return /(?:^|\/)(?:AGENTS(?:\.override)?\.md|CLAUDE\.md)$/i.test(path);
 }
 
-function projectFiles(project, platform) {
+export function developmentPathProtection(plan) {
+  const protectedPaths = new Set(plan.artifacts.map(file => file.path.toLowerCase()));
+  const initiative = plan.directory.toLowerCase();
+  return path => {
+    const folded = path.toLowerCase();
+    return protectedPaths.has(folded) || folded === initiative || folded.startsWith(initiative + '/') ||
+      instructionsPath(path) || /^(?:\.agentharness|\.agents|\.codex|\.opencode)(?:\/|$)/i.test(path) ||
+      /^opencode\.jsonc?$/i.test(path);
+  };
+}
+
+function projectFiles(project, platform, additionalPaths = []) {
   const paths = new Set(trackedPaths(project));
   const directories = new Set(['.']);
-  for (const path of paths) {
+  for (const path of new Set([...paths, ...additionalPaths])) {
     for (let parent = posix.dirname(path); !directories.has(parent); parent = posix.dirname(parent)) {
       directories.add(parent);
     }
@@ -121,21 +134,201 @@ function replaceFile(path, bytes, mode, existed) {
   }
 }
 
+function publicationFiles(snapshot) {
+  return new Map([
+    ...snapshot.deleted.map(path => [path, null]),
+    ...snapshot.files.map(({ path, hash, mode }) => [path, { hash, mode }]),
+  ]);
+}
+
+function publicationManifest(store, state, proof) {
+  const snapshot = store.manifest(state.snapshotId);
+  const identity = proof?.identity;
+  if (proof?.decision?.status !== 'completed' || proof.decision.final !== true ||
+      proof.scope?.final !== true || proof.snapshotId !== snapshot.snapshotId ||
+      identity?.runId !== state.id || identity.groupId !== state.groupId ||
+      identity.bundle !== state.bundle || identity.snapshotId !== snapshot.snapshotId ||
+      !isDeepStrictEqual(identity.documents, snapshot.documents) || !proof.tester || !proof.evaluator ||
+      ![proof.tester, proof.evaluator].every(ref => isDeepStrictEqual(store.artifact(ref).identity, identity))) {
+    throw new Error('Отсутствует успешная итоговая проверка снимка ' + snapshot.snapshotId);
+  }
+  return snapshot;
+}
+
+function publicationStage(project, path, nonce, index) {
+  const staged = posix.join(posix.dirname(path), '.agentharness-publication-' + nonce + '-' + index + '.tmp');
+  return { staged, target: projectPath(project, staged) };
+}
+
+function stagePublicationFile(target, bytes, mode) {
+  const fd = openSync(target, 'wx', mode);
+  try {
+    writeFileSync(fd, bytes);
+    if (process.platform !== 'win32') chmodSync(target, mode);
+    fsyncSync(fd);
+  } finally { closeSync(fd); }
+}
+
+// The coordinator owns the initiative lock and enters publication after the final group passes.
+// This operation owns the worktree lock and records completion before returning.
+export function publishDevelopment({ project, plan, store, signal }) {
+  const lock = projectPath(project, local + 'development/apply.lock');
+  mkdirSync(dirname(lock), { recursive: true });
+  const release = acquireLocalLock(lock,
+    'Разработка уже запущена для этого рабочего дерева. Если процесс завершился аварийно, проверьте ' + lock);
+  try {
+    let state = store.load();
+    if (!state || !['publication', 'completed'].includes(state.phase) || bundleIdentity(plan) !== state.bundle) {
+      throw new Error('Нет запуска на этапе итогового переноса для согласованного комплекта.');
+    }
+    const { id: runId, groupId, snapshotId, baselineId, bundle } = state;
+    const group = state.groups.find(item => item.id === groupId);
+    const proof = group?.verification.at(-1);
+    const final = publicationManifest(store, state, proof);
+    const before = publicationFiles(store.manifest(baselineId));
+    const after = publicationFiles(final);
+    const paths = sortPaths(new Set([...before.keys(), ...after.keys()]));
+    const isProtected = developmentPathProtection(plan);
+    const updates = [];
+    for (const path of paths) {
+      const original = before.get(path) ?? null;
+      const result = after.get(path) ?? null;
+      if (sameFile(original, result)) continue;
+      if (isProtected(path)) throw new Error('Изменился согласованный вход: ' + path);
+      updates.push({ path, before: original, after: result });
+    }
+    const intentData = { runId, groupId, bundle, baselineId, snapshotId, tester: proof.tester,
+      evaluator: proof.evaluator, updates };
+    const saved = state.publication;
+    const intent = saved ? store.artifact(saved.intent) : { ...intentData, nonce: randomUUID() };
+    if (!intent || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(intent.nonce) ||
+        !isDeepStrictEqual(intent, { ...intentData, nonce: intent.nonce }) ||
+        (saved && saved.snapshotId !== snapshotId)) {
+      throw new Error('Намерение переноса не совпадает с итоговой проверкой снимка ' + snapshotId);
+    }
+    if (state.phase === 'completed') {
+      if (saved?.completed !== true) throw new Error('Отсутствует запись о завершении переноса ' + snapshotId);
+      return { runId, groupId, snapshotId, paths: updates.map(update => update.path), written: [] };
+    }
+    if (saved?.completed) throw new Error('Запись о завершении переноса не соответствует фазе ' + snapshotId);
+
+    function remaining(recovering) {
+      const pending = [];
+      const stagedPaths = new Set();
+      const changed = new Map(updates.map(update => [update.path, update]));
+      for (const path of paths) {
+        const actual = fileState(project, path);
+        const update = changed.get(path);
+        if (!update) {
+          if (!sameFile(actual, before.get(path) ?? null)) throw new Error('Изменился неизменяемый вход переноса: ' + path);
+          continue;
+        }
+        if (recovering && sameFile(actual, update.after)) continue;
+        if (!sameFile(actual, update.before)) throw new Error('Конфликт с текущим состоянием пути при переносе: ' + path);
+        pending.push(update);
+      }
+      for (const [index, update] of updates.entries()) {
+        if (!update.after) continue;
+        const { staged, target } = publicationStage(project, update.path, intent.nonce, index);
+        const entry = lstatSync(target, { throwIfNoEntry: false });
+        if (!entry) continue;
+        if (!recovering || !pending.includes(update) || before.has(staged) || after.has(staged) ||
+            !entry.isFile() || entry.nlink !== 1) {
+          throw new Error('Неизвестное состояние временного пути переноса: ' + staged);
+        }
+        stagedPaths.add(staged);
+      }
+      for (const path of projectFiles(project, state.platform, paths)) {
+        if (!before.has(path) && !after.has(path) && !stagedPaths.has(path) && fileState(project, path)) {
+          throw new Error('Добавлен новый вход проекта при переносе: ' + path);
+        }
+      }
+      return pending;
+    }
+
+    function transition(update) {
+      state = store.transition((draft, tx) => {
+        if (draft.phase !== 'publication' || draft.groupId !== groupId || draft.snapshotId !== snapshotId ||
+            !isDeepStrictEqual(draft.publication, state.publication) ||
+            !isDeepStrictEqual(draft.groups.find(item => item.id === groupId)?.verification.at(-1), proof)) {
+          throw new Error('Состояние итогового переноса изменилось: ' + snapshotId);
+        }
+        update(draft, tx);
+      });
+    }
+
+    signal?.throwIfAborted();
+    remaining(Boolean(saved));
+    if (!saved) {
+      transition((draft, tx) => {
+        draft.publication = { snapshotId, intent: tx.writeArtifact(intent) };
+      });
+    }
+    const pending = remaining(true);
+    const pendingSet = new Set(pending);
+    const bytes = new Map();
+    if (pending.some(update => update.after)) {
+      const copy = store.materialize(snapshotId);
+      try {
+        for (const { path, after } of pending) {
+          if (!after) continue;
+          const contents = readFileSync(projectPath(copy.directory, path));
+          if (digest(contents) !== after.hash) throw new Error('Изменились байты проверенного снимка: ' + path);
+          bytes.set(path, contents);
+        }
+      } finally { copy.close(); }
+    }
+
+    remaining(true);
+    const written = [];
+    for (const [index, update] of updates.entries()) {
+      if (!pendingSet.has(update)) continue;
+      signal?.throwIfAborted();
+      const { path, before: original, after: result } = update;
+      const target = projectPath(project, path);
+      function verifyOriginal() {
+        if (!sameFile(fileState(project, path), original)) {
+          throw new Error('Изменился путь непосредственно перед переносом: ' + path);
+        }
+      }
+      verifyOriginal();
+      if (result) {
+        mkdirSync(dirname(target), { recursive: true });
+        const { staged, target: temporary } = publicationStage(project, path, intent.nonce, index);
+        const prior = lstatSync(temporary, { throwIfNoEntry: false });
+        if (prior) {
+          if (!prior.isFile() || prior.nlink !== 1 || before.has(staged) || after.has(staged)) {
+            throw new Error('Небезопасный временный путь переноса: ' + staged);
+          }
+          unlinkSync(temporary);
+        }
+        stagePublicationFile(temporary, bytes.get(path), result.mode);
+        verifyOriginal();
+        renameSync(temporary, target);
+      } else unlinkSync(target);
+      written.push(path);
+    }
+    signal?.throwIfAborted();
+    const missing = remaining(true);
+    if (missing.length) throw new Error('Перенос не завершён для путей: ' + missing.map(update => update.path).join(', '));
+    assertSnapshot(project, final);
+    transition(draft => {
+      draft.phase = 'completed';
+      draft.publication.completed = true;
+      draft.failure = null;
+    });
+    return { runId, groupId, snapshotId, paths: updates.map(update => update.path), written };
+  } finally { release(); }
+}
+
 export function developmentWorkspace(project, plan, platform) {
   const baseline = new Map();
   const edited = new Map();
   const instructions = [];
-  const protectedPaths = new Set(plan.artifacts.map(file => file.path.toLowerCase()));
   const paths = new Set([...projectFiles(project, platform), ...plan.artifacts.map(file => file.path)]);
   const directory = mkdtempSync(join(realpathSync(tmpdir()), 'agentharness-development-'));
   const close = () => rmSync(directory, { recursive: true, force: true });
-
-  function isProtected(path) {
-    const folded = path.toLowerCase();
-    return protectedPaths.has(folded) || folded.startsWith(plan.directory.toLowerCase() + '/') ||
-      instructionsPath(path) || /^(?:\.agentharness|\.agents|\.codex|\.opencode)(?:\/|$)/i.test(path) ||
-      /^opencode\.jsonc?$/i.test(path);
-  }
+  const isProtected = developmentPathProtection(plan);
 
   try {
     const names = new Set();

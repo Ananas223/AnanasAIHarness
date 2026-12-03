@@ -58,7 +58,7 @@ function common(role, reply, identity, manifest, directory, scope) {
   };
 }
 
-export function validateTester(reply, { identity, manifest, directory, checks, criteria, commandEvidence }) {
+export function validateTester(reply, { identity, manifest, directory, checks, criteria, commandEvidence, taskIds = [] }) {
   const facts = new Map(commandEvidence.map(record => [record.commandId, record]));
   const validator = common('Tester', reply, identity, manifest, directory, facts);
   const results = records(reply.checks, 'Tester checks');
@@ -81,11 +81,12 @@ export function validateTester(reply, { identity, manifest, directory, checks, c
       }
     }
   }
-  validator.validateFindings(new Set([...checks.flatMap(check => [check.id, check.group]), ...criteria.map(item => item.id)]));
+  validator.validateFindings(new Set([...taskIds, ...checks.flatMap(check => [check.id, check.group]), ...criteria.map(item => item.id)]));
   return { identity, checks: reply.checks, observations: reply.observations, findings: reply.findings };
 }
 
-export function validateEvaluator(reply, { identity, manifest, directory, criteria, testerReport }) {
+export function validateEvaluator(reply, { identity, manifest, directory, criteria, testerReport, taskIds = [] }) {
+  requireValid(isDeepStrictEqual(testerReport?.identity, identity), 'Evaluator: отчёт Tester относится к другой проверке.');
   const tester = new Map(testerReport.checks.map(entry => ['tester:' + entry.id, entry]));
   const validator = common('Evaluator', reply, identity, manifest, directory, tester);
   const results = records(reply.criteria, 'Evaluator criteria');
@@ -109,6 +110,27 @@ export function validateEvaluator(reply, { identity, manifest, directory, criter
       'Evaluator: нет условия применимости ' + criterion.id);
     }
   }
-  validator.validateFindings(new Set([...criteria.map(item => item.id), ...testerReport.checks.map(item => item.id)]));
+  validator.validateFindings(new Set([...taskIds, ...criteria.map(item => item.id), ...testerReport.checks.map(item => item.id)]));
   return { identity, criteria: reply.criteria, observations: reply.observations, findings: reply.findings };
+}
+
+export function assessmentBlockers({ checks, criteria }, testerReport, evaluatorReport) {
+  const blockers = [];
+  const tests = new Map(testerReport.checks.map(item => [item.id, item]));
+  const conclusions = new Map(evaluatorReport.criteria.map(item => [item.id, item]));
+  for (const { id, mandatory } of checks) {
+    const result = tests.get(id);
+    if (mandatory !== false && result?.status !== 'passed') {
+      blockers.push({ id, kind: 'check', status: result?.status ?? 'missing', evidence: result?.evidence ?? [],
+        explanation: result?.explanation });
+    }
+  }
+  for (const { id, mandatory } of criteria) {
+    const result = conclusions.get(id);
+    if (mandatory !== false && !['met', 'notApplicable'].includes(result?.status)) {
+      blockers.push({ id, kind: 'criterion', status: result?.status ?? 'missing', evidence: result?.evidence ?? [],
+        explanation: result?.explanation });
+    }
+  }
+  return blockers;
 }

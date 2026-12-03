@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,7 +8,7 @@ import { digest } from '../core/workflow/state.mjs';
 import { initiative, pipelineFixture } from './standard-pipeline-fixture.mjs';
 
 for (const platform of ['codex', 'opencode']) {
-  test(platform + ': portable 0.2.0 Markdown requires a fresh mode-specific approval', async t => {
+  test(platform + ': portable 0.2.0 Markdown requires a fresh mode-specific approval and an explicit selection', async t => {
     const fixture = await pipelineFixture(t, platform, { legacy: 'markdown', commands: false });
     const before = readFileSync(join(fixture.documents, 'requirements.md'));
     const tokens = {};
@@ -20,14 +19,13 @@ for (const platform of ['codex', 'opencode']) {
       tokens[approval[2]] = approval[1];
       if (approval[2] === 'orchestrate') {
         assert.notEqual(tokens.solo, tokens.orchestrate);
-        input.end('/develop solo\n/approve ' + tokens.solo + ' orchestrate\n/approve ' + tokens.solo + ' solo\n/retry\n/quit\n');
+        input.end('/develop solo\n/approve ' + tokens.solo + ' orchestrate\n/approve ' + tokens.solo + ' solo\n/quit\n');
       }
     });
     assert.match(transcript, /Используйте код согласования/);
     assert.match(transcript, /комплектом или вариантом/);
-    assert.match(transcript, /Попытка [a-f0-9-]+ завершена/);
-    assert.deepEqual(fixture.calls, ['solo', 'tester', 'evaluator']);
-    assert.equal(fixture.report().status, 'completed');
+    assert.match(transcript, /\/select [a-f0-9-]+ <ID>/);
+    assert.deepEqual(fixture.calls, []);
     assert.deepEqual(readFileSync(join(fixture.documents, 'requirements.md')), before);
   });
 }
@@ -44,18 +42,14 @@ function addInterruptedAttempt(fixture, publishIntent) {
   }
 }
 
-test('retry starts a new attempt when interrupted before the Developer call', async t => {
+test('retry retains a legacy attempt with no group recovery data', async t => {
   const fixture = await pipelineFixture(t, 'codex', { legacy: 'state' });
   addInterruptedAttempt(fixture);
-  const exited = execFileSync(process.execPath, ['-p', 'process.pid'], { encoding: 'utf8' });
-  writeFileSync(join(fixture.project, '.agentharness/local', initiative + '.lock'), exited);
-  const development = join(fixture.project, '.agentharness/local/development');
-  mkdirSync(development);
-  writeFileSync(join(development, 'apply.lock'), exited);
-  await fixture.run(() => {}, '/retry\n/quit\n');
-  const report = fixture.report();
-  assert.notEqual(report.id, 'interrupted-attempt');
-  assert.equal(report.status, 'completed');
+  const before = readFileSync(fixture.statePath);
+  const transcript = await fixture.run(() => {}, '/retry\n/quit\n');
+  assert.match(transcript, /interrupted-attempt.*отсутствует состояние для восстановления группы/);
+  assert.deepEqual(readFileSync(fixture.statePath), before);
+  assert.deepEqual(fixture.calls, []);
 });
 
 for (const partial of [false, true]) {
@@ -68,6 +62,7 @@ for (const partial of [false, true]) {
     addInterruptedAttempt(fixture, intent);
     const transcript = await fixture.run(() => {}, '/retry\n/quit\n');
     assert.match(transcript, partial ? /Незавершённый перенос/ : /Попытка interrupted-attempt завершена/);
+    assert.match(transcript, /interrupted-attempt\.json/);
     assert.deepEqual(fixture.calls, []);
     assert.equal(readFileSync(join(fixture.project, 'result.txt'), 'utf8'), 'approved');
     assert.equal(existsSync(join(fixture.project, 'other.txt')), false);

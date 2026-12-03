@@ -14,10 +14,18 @@ const stageLabels = {
   waiting: 'Ожидает',
   skipped: 'Пропущен',
 };
+const taskLabels = {
+  waiting: 'Ожидает',
+  running: 'В работе',
+  accepted: 'Результат сохранён',
+  recovery: 'Ожидает восстановления',
+  verified: 'Проверена',
+};
 const fileLabels = { document: 'Документ', staged: 'Черновик', published: 'Применён', report: 'Отчёт' };
 const ui = Object.fromEntries([
-  'approvals', 'composer', 'connection', 'file-content', 'file-count', 'file-heading', 'file-list', 'flow',
-  'initiative', 'input', 'input-error', 'messages', 'platform', 'recipient', 'send', 'status',
+  'approvals', 'composer', 'confirm-tasks', 'connection', 'file-content', 'file-count', 'file-heading', 'file-list', 'flow',
+  'initiative', 'input', 'input-error', 'messages', 'platform', 'recipient', 'selection-feedback', 'send', 'status',
+  'task-list', 'task-selection',
 ].map(id => [id, byId(id)]));
 let state;
 let submitting = false;
@@ -26,6 +34,7 @@ let selectedVersion;
 let selectionRequest = 0;
 let lastMessage = 0;
 let refreshRequest = 0;
+let taskChoices = [];
 const rendered = new Map();
 
 function update(key, data, render) {
@@ -43,11 +52,59 @@ function element(tag, text, className) {
   return node;
 }
 
+function checkedTaskIds() {
+  return taskChoices.filter(input => input.checked && !input.disabled).map(input => input.value);
+}
+
 function controls() {
   const disabled = submitting || !state?.connected || state.busy;
   ui.send.disabled = disabled;
   ui.status.disabled = disabled;
   for (const button of ui.approvals.querySelectorAll('button')) button.disabled = disabled;
+  const token = state?.development?.token;
+  for (const input of taskChoices) input.disabled = disabled || !token || input.dataset.status !== 'waiting';
+  ui['confirm-tasks'].disabled = disabled || !token || checkedTaskIds().length === 0;
+}
+
+function showTasks() {
+  const development = state.development;
+  const result = state.selectionResult;
+  ui['task-selection'].hidden = !development && !result;
+  ui['confirm-tasks'].hidden = !development?.token;
+  update('tasks', [development?.runId, development?.token, development?.tasks], () => {
+    taskChoices = [];
+    const rows = (development?.tasks ?? []).map(task => {
+      const row = element('li');
+      const label = element(development.token ? 'label' : 'div', undefined, 'task-row');
+      if (development.token) {
+        const input = element('input');
+        input.type = 'checkbox';
+        input.value = task.id;
+        input.dataset.status = task.status;
+        taskChoices.push(input);
+        label.append(input);
+      }
+      const description = element('span', task.id + ' — ' + task.title);
+      if (task.dependencies.length) {
+        description.append(element('small', 'Предшественники — ' + task.dependencies.join(', '), 'muted'));
+      }
+      label.append(description, element('small', taskLabels[task.status] ?? task.status, 'muted'));
+      row.append(label);
+      return row;
+    });
+    ui['task-list'].replaceChildren(...rows);
+  });
+  update('selection-result', result, () => {
+    const feedback = ui['selection-feedback'];
+    feedback.dataset.result = result?.type ?? '';
+    if (result?.type === 'development-selection-accepted') {
+      feedback.textContent = 'Приняты задачи — ' + result.taskIds.join(', ') + '.';
+    } else if (result?.type === 'development-selection-rejected') {
+      feedback.textContent = 'Выбор отклонён. ' + result.reason;
+    } else {
+      feedback.textContent = '';
+    }
+  });
 }
 
 function error(message) {
@@ -109,16 +166,17 @@ function showFiles() {
 }
 
 function show() {
-  const current = state.active ?? (roles[state.phase] ? state.phase : null);
+  const choosingTasks = state.phase === 'selection';
+  const current = state.active ?? (choosingTasks ? 'developer' : roles[state.phase] ? state.phase : null);
   ui.connection.dataset.online = state.connected;
   ui.connection.textContent = state.connected ? (state.busy ? 'В работе' : 'Сессия открыта') : 'Сессия завершена';
   ui.initiative.textContent = state.initiative ?? 'Инициатива';
   ui.platform.textContent = [state.platform, state.mode].filter(Boolean).join(' / ');
   ui.recipient.textContent = current ? roles[current] : state.connected ? 'Команды Harness' : 'Сессия завершена';
-  update('flow', [current, state.stages, state.mode, state.skippedDesign], () => {
+  update('flow', [current, choosingTasks, state.stages, state.mode, state.skippedDesign], () => {
     const ordered = Object.entries(roles).slice(0, state.skippedDesign ? 1 : state.mode && state.mode !== 'Standard' ? 3 : 6);
     ui.flow.replaceChildren(...ordered.map(([role, label]) => {
-      const status = state.stages[role] ?? 'waiting';
+      const status = choosingTasks && role === 'developer' ? 'waiting' : state.stages[role] ?? 'waiting';
       const item = element('li', undefined, 'stage');
       item.dataset.status = status;
       item.dataset.current = role === current;
@@ -153,6 +211,7 @@ function show() {
       return button;
     }));
   });
+  showTasks();
   showFiles();
   controls();
 }
@@ -195,6 +254,13 @@ async function send(text, clearInput = false) {
   }
 }
 
+ui['task-selection'].addEventListener('change', controls);
+ui['task-selection'].addEventListener('submit', event => {
+  event.preventDefault();
+  const token = state?.development?.token;
+  const ids = checkedTaskIds();
+  if (token && ids.length) return send(['/select', token, ...ids].join(' '));
+});
 ui.composer.addEventListener('submit', event => {
   event.preventDefault();
   if (ui.input.value.trim()) void send(ui.input.value, true);
